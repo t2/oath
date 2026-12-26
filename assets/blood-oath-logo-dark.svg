@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 140 56" width="140" height="56" role="img" aria-label="Oath Logo">
+  <defs>
+    <style>
+      .o-drop { transform-origin: 29.2px 28px; animation: dropIn 0.5s 0.15s cubic-bezier(0.22, 1, 0.36, 1) both; }
+      @keyframes dropIn {
+        0% { opacity: 0; transform: translateY(-3px) scale(0.72); }
+        100% { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .o-drop { animation: none !important; opacity: 1 !important; }
+      }
+    </style>
+  </defs>
+  <text x="14" y="42" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="40" font-weight="600" letter-spacing="-0.035em">Oath</text>
+  <path class="o-drop" fill="#EF4444" d="M29.2 21.1 C29.2 21.1 33.4 26.4 33.4 29.8 A4.2 4.2 0 1 1 25.0 29.8 C25.0 26.4 29.2 21.1 29.2 21.1 Z"/>
+</svg>

@@ -16,7 +16,7 @@ pub fn logo_svg() -> str {
     </style>
   </defs>
   <text x="14" y="42" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="40" font-weight="600" letter-spacing="-0.035em">Oath</text>
-  <path class="o-drop" fill="#DC2626" d="M29.4 20.6 C29.4 20.6 33.7 26.0 33.7 29.4 A4.3 4.3 0 1 1 25.1 29.4 C25.1 26.0 29.4 20.6 29.4 20.6 Z"/>
+  <path class="o-drop" fill="#DC2626" d="M29.2 21.1 C29.2 21.1 33.4 26.4 33.4 29.8 A4.2 4.2 0 1 1 25.0 29.8 C25.0 26.4 29.2 21.1 29.2 21.1 Z"/>
 </svg>"##
 }
 

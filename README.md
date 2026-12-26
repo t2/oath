@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/blood-oath-logo.svg" alt="Oath Logo" width="168" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/blood-oath-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/blood-oath-logo.svg" />
+    <img src="assets/blood-oath-logo.svg" alt="Oath Logo" width="168" />
+  </picture>
 </p>
 
 <h3 align="center">Self-hosted document signatures, written in Blood.</h3>
@@ -11,8 +15,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/status-alpha-dc2626?style=flat-square" alt="Alpha Status" />
-  <img src="https://img.shields.io/badge/written%20in-Blood%20v0.0.23-111111?style=flat-square" alt="Written in Blood" />
-  <img src="https://img.shields.io/badge/binary-~7.5%20MB-111111?style=flat-square" alt="Single Binary" />
+  <img src="https://img.shields.io/badge/written%20in-Blood%20v0.0.23-27272a?style=flat-square" alt="Written in Blood" />
+  <img src="https://img.shields.io/badge/binary-~7.5%20MB-27272a?style=flat-square" alt="Single Binary" />
   <img src="https://img.shields.io/badge/license-MIT-52525b?style=flat-square" alt="MIT License" />
 </p>
 
