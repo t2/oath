@@ -1,0 +1,1166 @@
+namespace oath.auth
+
+priv fn map_sql_err(err: sql.Error) -> oath.model.OathError {
+    match err {
+        .NotFound => .NotFound { message: "Record not found" }
+        .UniqueViolation => .Conflict { message: "An account with that email already exists" }
+        _ => .Internal { message: "Database operation failed" }
+    }
+}
+
+priv fn now_ts() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.sys.Clock.wall()
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(now_ts())
+}
+
+priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = now_ts().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+priv fn add_seconds_rfc3339(secs: i64) -> str needs { std.sys.Clock } {
+    let base = now_ts()
+    let target = (try std.time.add(base, std.time.seconds(secs))).ok() ?? base
+    std.time.format_rfc3339(target)
+}
+
+priv fn is_past_rfc3339(ts_str: str) -> bool needs { std.sys.Clock } {
+    if ts_str.is_empty() { return false }
+    let .Some(target) = (try std.time.parse_rfc3339(ts_str)).ok() else { return false }
+    now_ts().ns > target.ns
+}
+
+priv fn lowercase_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn to_public_user(u: oath.model.UserRow) -> oath.model.UserPublic {
+    oath.model.UserPublic {
+        id: u.id.clone(),
+        email: u.email.clone(),
+        name: u.name.clone(),
+        role: u.role.clone(),
+        active: u.active != 0,
+        totp_enabled: u.totp_enabled != 0,
+        oidc_linked: !u.oidc_sub.is_empty(),
+        created_at: u.created_at.clone(),
+        last_login_at: u.last_login_at.clone(),
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct CountRow {
+    c: i64
+}
+
+@derive(sql.Row)
+priv struct SessionRow {
+    id: str
+    user_id: str
+    token_hash: str
+    created_at: str
+    last_seen_at: str
+    expires_at: str
+    ip: str
+    user_agent: str
+}
+
+@derive(sql.Row)
+priv struct OidcStateRow {
+    state_hash: str
+    nonce: str
+    code_verifier: str
+    expires_at: str
+}
+
+@derive(std.Json)
+priv struct BackupCodeList {
+    hashes: Vec<str>
+}
+
+/// Initializes Milestone 3 tables: users, sessions, security_settings, oidc_states, site_audit.
+pub fn init_schema() needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            password_hash TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'member',
+            active INTEGER NOT NULL DEFAULT 1,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT NOT NULL DEFAULT '',
+            totp_secret TEXT NOT NULL DEFAULT '',
+            totp_enabled INTEGER NOT NULL DEFAULT 0,
+            backup_codes_json TEXT NOT NULL DEFAULT '{"hashes":[]}',
+            oidc_sub TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            last_login_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            ip TEXT NOT NULL DEFAULT '',
+            user_agent TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+
+        CREATE TABLE IF NOT EXISTS security_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            signup_policy TEXT NOT NULL DEFAULT 'open',
+            allowed_domain TEXT NOT NULL DEFAULT '',
+            require_2fa INTEGER NOT NULL DEFAULT 0,
+            idle_timeout_mins INTEGER NOT NULL DEFAULT 480,
+            retention_days INTEGER NOT NULL DEFAULT 0,
+            part11_mode INTEGER NOT NULL DEFAULT 0,
+            siem_stdout INTEGER NOT NULL DEFAULT 0,
+            embed_allowed_origins TEXT NOT NULL DEFAULT '',
+            oidc_enabled INTEGER NOT NULL DEFAULT 0,
+            oidc_provider_name TEXT NOT NULL DEFAULT 'SSO',
+            oidc_issuer TEXT NOT NULL DEFAULT '',
+            oidc_client_id TEXT NOT NULL DEFAULT '',
+            oidc_client_secret TEXT NOT NULL DEFAULT '',
+            oidc_auth_url TEXT NOT NULL DEFAULT '',
+            oidc_token_url TEXT NOT NULL DEFAULT '',
+            oidc_userinfo_url TEXT NOT NULL DEFAULT '',
+            oidc_disable_password INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS oidc_states (
+            state_hash TEXT PRIMARY KEY,
+            nonce TEXT NOT NULL,
+            code_verifier TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS site_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            actor_email TEXT NOT NULL DEFAULT '',
+            actor_role TEXT NOT NULL DEFAULT '',
+            target_type TEXT NOT NULL DEFAULT '',
+            target_id TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT '',
+            ip TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_site_audit_created ON site_audit(created_at DESC);
+        """
+    try { sql.exec_script(ddl)? } catch { e => fail map_sql_err(e) }
+
+    let now = now_rfc3339()
+    let _ = try {
+        sql.exec(
+            "INSERT OR IGNORE INTO security_settings(id, updated_at) VALUES(1, ?)",
+            [sql.text(now)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+/// Pluggable SIEM JSON log sink (stdout in production, silent in unit tests).
+pub service SiemSink {
+    fn emit(line: str);
+}
+
+pub layer SiemSink.Stdout: SiemSink needs { std.sys.Stdio } {
+    fn emit(line: str) {
+        let _ = (try std.sys.Stdio.write_out("$line\n")).ok()
+    }
+}
+
+pub layer SiemSink.Silent: SiemSink {
+    fn emit(_line: str) {}
+}
+
+/// Pluggable OIDC token/userinfo exchange client (live HTTP in production, mockable in tests).
+pub service OidcClient {
+    fn exchange(
+        token_url: str,
+        userinfo_url: str,
+        form_body: str,
+    ) -> (str, str, str) fails { oath.model.OathError };
+}
+
+@derive(std.Json)
+priv struct OidcTokenRes {
+    access_token: str = ""
+    id_token: str = ""
+}
+
+@derive(std.Json)
+priv struct OidcUserInfo {
+    sub: str = ""
+    email: str = ""
+    name: str = ""
+}
+
+pub layer OidcClient.Live: OidcClient needs { http.Client } {
+    fn exchange(
+        token_url: str,
+        userinfo_url: str,
+        form_body: str,
+    ) -> (str, str, str) fails { oath.model.OathError } {
+        let tok_req = try {
+            http.ClientRequest.post(token_url)
+                .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                .with_text_body(form_body)
+        } catch { _ => fail .Internal { message: "Invalid OIDC token request configuration" } }
+
+        let tok_resp = try { http.Client.execute(tok_req)? } catch {
+            e => fail .Unauthorized { message: "OIDC token exchange failed: ${e.describe()}" }
+        }
+        if !tok_resp.is_ok() {
+            fail .Unauthorized { message: "OIDC token endpoint returned HTTP ${tok_resp.status}" }
+        }
+        let tok_data = try { tok_resp.json<OidcTokenRes>()? } catch {
+            _ => fail .Unauthorized { message: "Could not parse OIDC token response" }
+        }
+        if tok_data.access_token.is_empty() {
+            fail .Unauthorized { message: "OIDC provider did not return an access_token" }
+        }
+
+        let ui_req = try {
+            http.ClientRequest.get(userinfo_url).with_bearer(tok_data.access_token)?
+        } catch { _ => fail .Internal { message: "Invalid OIDC userinfo request" } }
+        let ui_resp = try { http.Client.execute(ui_req)? } catch {
+            e => fail .Unauthorized { message: "OIDC userinfo fetch failed: ${e.describe()}" }
+        }
+        if !ui_resp.is_ok() {
+            fail .Unauthorized { message: "OIDC userinfo returned HTTP ${ui_resp.status}" }
+        }
+        let info = try { ui_resp.json<OidcUserInfo>()? } catch {
+            _ => fail .Unauthorized { message: "Could not parse OIDC userinfo payload" }
+        }
+        (info.sub, info.email, info.name)
+    }
+}
+
+pub layer OidcClient.Mock(sub: str, email: str, name: str): OidcClient {
+    fn exchange(_token_url: str, _userinfo_url: str, _form_body: str) -> (str, str, str) fails { oath.model.OathError } {
+        (sub.clone(), email.clone(), name.clone())
+    }
+}
+
+pub struct SiteAuditInput {
+    pub event_type: str
+    pub actor_email: str
+    pub actor_role: str = ""
+    pub target_type: str = ""
+    pub target_id: str = ""
+    pub detail: str = ""
+    pub ip: str = "127.0.0.1"
+}
+
+/// Records an immutable site-wide governance event in SQLite (and optionally streams JSON SIEM line to stdout).
+pub fn record_site_audit(ev: SiteAuditInput) needs { sql.Db, std.sys.Clock, SiemSink } {
+    let created_at = now_rfc3339()
+    let _ = (try sql.exec(
+        "INSERT INTO site_audit(event_type, actor_email, actor_role, target_type, target_id, detail, ip, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(ev.event_type),
+            sql.text(ev.actor_email),
+            sql.text(ev.actor_role),
+            sql.text(ev.target_type),
+            sql.text(ev.target_id),
+            sql.text(ev.detail),
+            sql.text(ev.ip),
+            sql.text(created_at),
+        ],
+    )).ok()
+
+    let sec = (try get_security_settings()).ok()
+    if sec is .Some(s) && s.siem_stdout != 0 {
+        let row = oath.model.SiteAuditRow {
+            id: 0,
+            event_type: ev.event_type.clone(),
+            actor_email: ev.actor_email.clone(),
+            actor_role: ev.actor_role.clone(),
+            target_type: ev.target_type.clone(),
+            target_id: ev.target_id.clone(),
+            detail: ev.detail.clone(),
+            ip: ev.ip.clone(),
+            created_at,
+        }
+        SiemSink.emit(std.json.encode(row))
+    }
+}
+
+/// Returns total number of registered user accounts (0 means first-run setup has not been completed yet).
+pub fn user_count() -> i64 needs { sql.Db } fails { oath.model.OathError } {
+    let row = try {
+        sql.query_opt<CountRow>("SELECT COUNT(*) AS c FROM users", [])?
+    } catch { e => fail map_sql_err(e) }
+    match row {
+        .Some(r) => r.c
+        .None => 0
+    }
+}
+
+/// Reads singleton security & compliance settings.
+pub fn get_security_settings() -> oath.model.SecuritySettings needs { sql.Db } fails { oath.model.OathError } {
+    let opt = try {
+        sql.query_opt<oath.model.SecuritySettings>(
+            "SELECT signup_policy, allowed_domain, require_2fa, idle_timeout_mins, retention_days, part11_mode, siem_stdout, embed_allowed_origins, oidc_enabled, oidc_provider_name, oidc_issuer, oidc_client_id, oidc_client_secret, oidc_auth_url, oidc_token_url, oidc_userinfo_url, oidc_disable_password FROM security_settings WHERE id = 1",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    match opt {
+        .Some(s) => s
+        .None => oath.model.SecuritySettings {}
+    }
+}
+
+/// Updates organization security, SSO, retention, embed CSP, SIEM, and 21 CFR Part 11 settings.
+pub fn update_security_settings(
+    req: oath.model.SecuritySettings,
+) -> oath.model.SecuritySettings needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let policy = req.signup_policy.trim()
+    if policy != "open" && policy != "domain" && policy != "disabled" {
+        fail .BadRequest { message: "signup_policy must be 'open', 'domain', or 'disabled'" }
+    }
+    let idle = if req.idle_timeout_mins < 5 { 5 } else if req.idle_timeout_mins > 43200 { 43200 } else { req.idle_timeout_mins }
+    let ret = if req.retention_days < 0 { 0 } else if req.retention_days > 3650 { 3650 } else { req.retention_days }
+    let prov = if req.oidc_provider_name.trim().is_empty() { "SSO" } else { req.oidc_provider_name.trim() }
+    let now = now_rfc3339()
+
+    let _ = try {
+        sql.exec(
+            "UPDATE security_settings SET signup_policy = ?, allowed_domain = ?, require_2fa = ?, idle_timeout_mins = ?, retention_days = ?, part11_mode = ?, siem_stdout = ?, embed_allowed_origins = ?, oidc_enabled = ?, oidc_provider_name = ?, oidc_issuer = ?, oidc_client_id = ?, oidc_client_secret = ?, oidc_auth_url = ?, oidc_token_url = ?, oidc_userinfo_url = ?, oidc_disable_password = ?, updated_at = ? WHERE id = 1",
+            [
+                sql.text(policy),
+                sql.text(lowercase_ascii(req.allowed_domain.trim())),
+                sql.int(if req.require_2fa != 0 { 1 } else { 0 }),
+                sql.int(idle),
+                sql.int(ret),
+                sql.int(if req.part11_mode != 0 { 1 } else { 0 }),
+                sql.int(if req.siem_stdout != 0 { 1 } else { 0 }),
+                sql.text(req.embed_allowed_origins.trim()),
+                sql.int(if req.oidc_enabled != 0 { 1 } else { 0 }),
+                sql.text(prov),
+                sql.text(req.oidc_issuer.trim()),
+                sql.text(req.oidc_client_id.trim()),
+                sql.text(req.oidc_client_secret.trim()),
+                sql.text(req.oidc_auth_url.trim()),
+                sql.text(req.oidc_token_url.trim()),
+                sql.text(req.oidc_userinfo_url.trim()),
+                sql.int(if req.oidc_disable_password != 0 { 1 } else { 0 }),
+                sql.text(now),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    get_security_settings()?
+}
+
+priv fn fetch_user_by_email(email: str) -> Option<oath.model.UserRow> needs { sql.Db } fails { oath.model.OathError } {
+    let norm = lowercase_ascii(email.trim())
+    try {
+        sql.query_opt<oath.model.UserRow>(
+            "SELECT id, email, name, password_hash, role, active, failed_attempts, locked_until, totp_secret, totp_enabled, backup_codes_json, oidc_sub, created_at, last_login_at FROM users WHERE email = ?",
+            [sql.text(norm)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+priv fn fetch_user_by_id(user_id: str) -> Option<oath.model.UserRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_opt<oath.model.UserRow>(
+            "SELECT id, email, name, password_hash, role, active, failed_attempts, locked_until, totp_secret, totp_enabled, backup_codes_json, oidc_sub, created_at, last_login_at FROM users WHERE id = ?",
+            [sql.text(user_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+priv fn create_session_for_user(
+    user: oath.model.UserRow,
+    client: oath.model.ClientMeta,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let sid = try { oath.crypto.random_token(8)? } catch { _ => fail .Internal { message: "Failed to generate session ID" } }
+    let raw_tok = try { oath.crypto.random_token(24)? } catch { _ => fail .Internal { message: "Failed to generate session token" } }
+    let tok_hash = oath.crypto.hash_session_token(raw_tok)
+    let now = now_rfc3339()
+    let expires = add_seconds_rfc3339(7 * 86_400)
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO sessions(id, user_id, token_hash, created_at, last_seen_at, expires_at, ip, user_agent) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text("sess_$sid"),
+                sql.text(user.id),
+                sql.text(tok_hash),
+                sql.text(now),
+                sql.text(now),
+                sql.text(expires),
+                sql.text(client.ip),
+                sql.text(client.user_agent),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = try {
+        sql.exec("UPDATE users SET last_login_at = ?, failed_attempts = 0, locked_until = '' WHERE id = ?", [sql.text(now), sql.text(user.id)])?
+    } catch { e => fail map_sql_err(e) }
+
+    raw_tok
+}
+
+/// First-run setup wizard: creates the initial Admin account with Argon2id hashing and optional SETUP_TOKEN check.
+pub fn setup_initial_admin(
+    req: oath.model.SetupAdminReq,
+    required_setup_token: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.AuthSessionRes needs { sql.Db, std.sys.Clock, std.sys.Random, SiemSink } fails { oath.model.OathError } {
+    if user_count()? > 0 {
+        fail .Conflict { message: "Initial admin account has already been configured" }
+    }
+    if !required_setup_token.trim().is_empty() && !oath.crypto.ct_eq_str(req.setup_token.trim(), required_setup_token.trim()) {
+        fail .Unauthorized { message: "Invalid SETUP_TOKEN" }
+    }
+    let name = req.name.trim()
+    let email = lowercase_ascii(req.email.trim())
+    if name.is_empty() || !email.contains("@") {
+        fail .BadRequest { message: "Valid full name and email are required" }
+    }
+    if req.password.len() < 8 {
+        fail .BadRequest { message: "Password must be at least 8 characters" }
+    }
+
+    let pw_hash = try { oath.crypto.hash_password(req.password)? } catch {
+        _ => fail .Internal { message: "Failed to hash password with Argon2id" }
+    }
+    let uid_rand = try { oath.crypto.random_token(8)? } catch { _ => fail .Internal { message: "Failed to generate user ID" } }
+    let uid = "usr_$uid_rand"
+    let now = now_rfc3339()
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO users(id, email, name, password_hash, role, active, created_at, last_login_at) VALUES(?, ?, ?, ?, 'admin', 1, ?, ?)",
+            [sql.text(uid), sql.text(email), sql.text(name), sql.text(pw_hash), sql.text(now), sql.text(now)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let .Some(user) = fetch_user_by_id(uid)? else {
+        fail .Internal { message: "Failed to reload created admin" }
+    }
+    let tok = create_session_for_user(user, client)?
+    record_site_audit(SiteAuditInput {
+        event_type: "auth.setup_admin",
+        actor_email: email,
+        actor_role: "admin",
+        target_type: "user",
+        target_id: uid,
+        detail: "Initialized workspace admin account (Argon2id)",
+        ip: client.ip.clone(),
+    })
+
+    oath.model.AuthSessionRes {
+        user: to_public_user(user),
+        session_token: tok,
+        totp_required: false,
+        message: "Admin account created",
+    }
+}
+
+/// Registers a new user account subject to signup policy (or directly when invoked by an admin).
+pub fn register_user(
+    req: oath.model.RegisterUserReq,
+    by_admin: bool,
+    actor_email: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.UserPublic needs { sql.Db, std.sys.Clock, std.sys.Random, SiemSink } fails { oath.model.OathError } {
+    let name = req.name.trim()
+    let email = lowercase_ascii(req.email.trim())
+    if name.is_empty() || !email.contains("@") {
+        fail .BadRequest { message: "Valid name and email are required" }
+    }
+    if req.password.len() < 8 {
+        fail .BadRequest { message: "Password must be at least 8 characters" }
+    }
+
+    let sec = get_security_settings()?
+    if !by_admin {
+        if sec.signup_policy == "disabled" {
+            fail .Unauthorized { message: "Self-registration is disabled by your administrator" }
+        }
+        if sec.signup_policy == "domain" && !sec.allowed_domain.is_empty() {
+            let suffix = "@${sec.allowed_domain}"
+            if !email.ends_with(suffix) {
+                fail .Unauthorized { message: "Only $suffix email addresses are permitted to register" }
+            }
+        }
+    }
+
+    let role = if by_admin && req.role.trim() == "admin" { "admin" } else { "member" }
+    let pw_hash = try { oath.crypto.hash_password(req.password)? } catch {
+        _ => fail .Internal { message: "Password hashing failed" }
+    }
+    let uid_rand = try { oath.crypto.random_token(8)? } catch { _ => fail .Internal { message: "ID generation failed" } }
+    let uid = "usr_$uid_rand"
+    let now = now_rfc3339()
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO users(id, email, name, password_hash, role, active, created_at) VALUES(?, ?, ?, ?, ?, 1, ?)",
+            [sql.text(uid), sql.text(email), sql.text(name), sql.text(pw_hash), sql.text(role), sql.text(now)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let .Some(user) = fetch_user_by_id(uid)? else {
+        fail .Internal { message: "Failed to reload registered user" }
+    }
+    record_site_audit(SiteAuditInput {
+        event_type: if by_admin { "team.member_added" } else { "auth.registered" },
+        actor_email: if actor_email.is_empty() { email.clone() } else { actor_email.clone() },
+        actor_role: if by_admin { "admin" } else { role.clone() },
+        target_type: "user",
+        target_id: uid,
+        detail: "Added $email ($role)",
+        ip: client.ip.clone(),
+    })
+    to_public_user(user)
+}
+
+priv fn consume_backup_code(user: oath.model.UserRow, raw_code: str) -> bool needs { sql.Db } fails { oath.model.OathError } {
+    let clean = raw_code.trim()
+    if clean.is_empty() { return false }
+    let target_hash = oath.crypto.hash_secret_code(clean)
+    let list_opt = (try std.json.decode<BackupCodeList>(user.backup_codes_json)).ok()
+    let .Some(list) = list_opt else { return false }
+    let remaining: Vec<str> = []
+    let matched = false
+    for i in 0..list.hashes.len() {
+        let h = list.hashes[i]
+        if !matched && oath.crypto.ct_eq_str(h, target_hash) {
+            matched = true
+        } else {
+            remaining.push(h.clone())
+        }
+    }
+    if matched {
+        let encoded = std.json.encode(BackupCodeList { hashes: remaining })
+        let _ = try {
+            sql.exec("UPDATE users SET backup_codes_json = ? WHERE id = ?", [sql.text(encoded), sql.text(user.id)])?
+        } catch { e => fail map_sql_err(e) }
+    }
+    matched
+}
+
+/// Authenticates a user with Argon2id + 10-attempt lockout + TOTP / single-use backup code verification.
+pub fn login_password(
+    req: oath.model.LoginReq,
+    client: oath.model.ClientMeta,
+) -> oath.model.AuthSessionRes needs { sql.Db, std.sys.Clock, std.sys.Random, SiemSink } fails { oath.model.OathError } {
+    let sec = get_security_settings()?
+    if sec.oidc_enabled != 0 && sec.oidc_disable_password != 0 {
+        fail .Unauthorized { message: "Password login is disabled; please sign in with ${sec.oidc_provider_name}" }
+    }
+
+    let email = lowercase_ascii(req.email.trim())
+    let .Some(user) = fetch_user_by_email(email)? else {
+        fail .Unauthorized { message: "Invalid email or password" }
+    }
+    if user.active == 0 {
+        fail .Unauthorized { message: "This account has been deactivated" }
+    }
+    if !user.locked_until.is_empty() && !is_past_rfc3339(user.locked_until) {
+        fail .Unauthorized { message: "Account temporarily locked after 10 failed attempts until ${user.locked_until}" }
+    }
+
+    if !oath.crypto.verify_password(req.password, user.password_hash) {
+        let next_fails = user.failed_attempts + 1
+        let lock_until = if next_fails >= 10 { add_seconds_rfc3339(15 * 60) } else { "" }
+        let _ = try {
+            sql.exec(
+                "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+                [sql.int(next_fails), sql.text(lock_until), sql.text(user.id)],
+            )?
+        } catch { e => fail map_sql_err(e) }
+        record_site_audit(SiteAuditInput {
+            event_type: if next_fails >= 10 { "auth.locked_out" } else { "auth.login_failed" },
+            actor_email: email,
+            actor_role: user.role,
+            target_type: "user",
+            target_id: user.id,
+            detail: "Failed login attempt $next_fails/10",
+            ip: client.ip.clone(),
+        })
+        if next_fails >= 10 {
+            fail .Unauthorized { message: "Account locked for 15 minutes after 10 failed attempts" }
+        }
+        fail .Unauthorized { message: "Invalid email or password" }
+    }
+
+    if user.totp_enabled != 0 {
+        let code = req.totp_code.trim()
+        if code.is_empty() {
+            return oath.model.AuthSessionRes {
+                user: to_public_user(user),
+                session_token: "",
+                totp_required: true,
+                message: "Enter your 6-digit authenticator code or a single-use backup code",
+            }
+        }
+        let totp_ok = oath.crypto.totp_verify(user.totp_secret, code, now_unix_secs())
+        let backup_ok = if totp_ok { false } else { consume_backup_code(user, code)? }
+        if !totp_ok && !backup_ok {
+            fail .Unauthorized { message: "Invalid 2FA verification code" }
+        }
+    }
+
+    let tok = create_session_for_user(user, client)?
+    record_site_audit(SiteAuditInput {
+        event_type: "auth.login",
+        actor_email: user.email.clone(),
+        actor_role: user.role.clone(),
+        target_type: "user",
+        target_id: user.id.clone(),
+        detail: if user.totp_enabled != 0 { "Signed in (Argon2id + 2FA)" } else { "Signed in (Argon2id)" },
+        ip: client.ip.clone(),
+    })
+
+    oath.model.AuthSessionRes {
+        user: to_public_user(user),
+        session_token: tok,
+        totp_required: false,
+        message: "Signed in",
+    }
+}
+
+/// Validates a session token, enforces idle timeout, and touches `last_seen_at`.
+pub fn authenticate_session(raw_token: str) -> Option<oath.model.UserPublic> needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let tok = raw_token.trim()
+    if tok.is_empty() { return .None }
+    let tok_hash = oath.crypto.hash_session_token(tok)
+    let opt = try {
+        sql.query_opt<SessionRow>(
+            "SELECT id, user_id, token_hash, created_at, last_seen_at, expires_at, ip, user_agent FROM sessions WHERE token_hash = ?",
+            [sql.text(tok_hash)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(sess) = opt else { return .None }
+
+    if is_past_rfc3339(sess.expires_at) {
+        let _ = (try sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(sess.id)])).ok()
+        return .None
+    }
+
+    let sec = get_security_settings()?
+    if (try std.time.parse_rfc3339(sess.last_seen_at)).ok() is .Some(last_ts) {
+        let idle_limit = (try std.time.add(last_ts, std.time.seconds(sec.idle_timeout_mins * 60))).ok() ?? last_ts
+        if now_ts().ns > idle_limit.ns {
+            let _ = (try sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(sess.id)])).ok()
+            return .None
+        }
+    }
+
+    let .Some(user) = fetch_user_by_id(sess.user_id)? else { return .None }
+    if user.active == 0 { return .None }
+
+    let now = now_rfc3339()
+    let _ = (try sql.exec("UPDATE sessions SET last_seen_at = ? WHERE id = ?", [sql.text(now), sql.text(sess.id)])).ok()
+    .Some(to_public_user(user))
+}
+
+/// Revokes a session token on logout.
+pub fn logout_session(raw_token: str) needs { sql.Db } {
+    if raw_token.trim().is_empty() { return }
+    let tok_hash = oath.crypto.hash_session_token(raw_token.trim())
+    let _ = (try sql.exec("DELETE FROM sessions WHERE token_hash = ?", [sql.text(tok_hash)])).ok()
+}
+
+/// Begins RFC 6238 TOTP 2FA setup: generates Base32 secret, otpauth:// URI, and 8 single-use backup codes.
+pub fn start_totp_setup(
+    user_id: str,
+    org_name: str,
+) -> oath.model.TotpSetupRes needs { sql.Db, std.sys.Random } fails { oath.model.OathError } {
+    let .Some(user) = fetch_user_by_id(user_id)? else {
+        fail .NotFound { message: "User not found" }
+    }
+    let secret = try { oath.crypto.totp_generate_secret()? } catch {
+        _ => fail .Internal { message: "Failed to generate TOTP secret" }
+    }
+    let raw_codes: Vec<str> = []
+    let hashes: Vec<str> = []
+    for _ in 0..8 {
+        let c = try { oath.crypto.random_token(4)? } catch { _ => fail .Internal { message: "Failed to generate backup code" } }
+        raw_codes.push(c.clone())
+        hashes.push(oath.crypto.hash_secret_code(c))
+    }
+    let encoded_hashes = std.json.encode(BackupCodeList { hashes })
+    let _ = try {
+        sql.exec(
+            "UPDATE users SET totp_secret = ?, backup_codes_json = ? WHERE id = ?",
+            [sql.text(secret), sql.text(encoded_hashes), sql.text(user.id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let issuer = if org_name.trim().is_empty() { "Oath" } else { org_name.trim().replace(" ", "%20") }
+    let uri = "otpauth://totp/$issuer:${user.email}?secret=$secret&issuer=$issuer&algorithm=SHA1&digits=6&period=30"
+    oath.model.TotpSetupRes {
+        secret,
+        otpauth_uri: uri,
+        backup_codes: raw_codes,
+    }
+}
+
+/// Confirms TOTP setup by verifying a live 6-digit authenticator code and activating 2FA.
+pub fn confirm_totp(
+    user_id: str,
+    code: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.UserPublic needs { sql.Db, std.sys.Clock, SiemSink } fails { oath.model.OathError } {
+    let .Some(user) = fetch_user_by_id(user_id)? else {
+        fail .NotFound { message: "User not found" }
+    }
+    if user.totp_secret.is_empty() {
+        fail .BadRequest { message: "Start 2FA setup first" }
+    }
+    if !oath.crypto.totp_verify(user.totp_secret, code, now_unix_secs()) {
+        fail .BadRequest { message: "Code did not match — check your authenticator clock and try again" }
+    }
+    let _ = try {
+        sql.exec("UPDATE users SET totp_enabled = 1 WHERE id = ?", [sql.text(user.id)])?
+    } catch { e => fail map_sql_err(e) }
+    record_site_audit(SiteAuditInput {
+        event_type: "auth.totp_enabled",
+        actor_email: user.email.clone(),
+        actor_role: user.role.clone(),
+        target_type: "user",
+        target_id: user.id.clone(),
+        detail: "Enabled TOTP 2FA with 8 backup codes",
+        ip: client.ip.clone(),
+    })
+    let .Some(updated) = fetch_user_by_id(user_id)? else {
+        fail .Internal { message: "Failed to reload user" }
+    }
+    to_public_user(updated)
+}
+
+/// Disables TOTP 2FA on a user account (refused if org requires 2FA).
+pub fn disable_totp(
+    user_id: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.UserPublic needs { sql.Db, std.sys.Clock, SiemSink } fails { oath.model.OathError } {
+    let sec = get_security_settings()?
+    if sec.require_2fa != 0 {
+        fail .Conflict { message: "2FA is required by your organization security policy" }
+    }
+    let .Some(user) = fetch_user_by_id(user_id)? else {
+        fail .NotFound { message: "User not found" }
+    }
+    let _ = try {
+        sql.exec("UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?", [sql.text(user.id)])?
+    } catch { e => fail map_sql_err(e) }
+    record_site_audit(SiteAuditInput {
+        event_type: "auth.totp_disabled",
+        actor_email: user.email.clone(),
+        actor_role: user.role.clone(),
+        target_type: "user",
+        target_id: user.id.clone(),
+        detail: "Disabled TOTP 2FA",
+        ip: client.ip.clone(),
+    })
+    let .Some(updated) = fetch_user_by_id(user_id)? else {
+        fail .Internal { message: "Failed to reload user" }
+    }
+    to_public_user(updated)
+}
+
+/// Lists all workspace members for Admin team management.
+pub fn list_members() -> Vec<oath.model.UserPublic> needs { sql.Db } fails { oath.model.OathError } {
+    let rows = try {
+        sql.query_as<oath.model.UserRow>(
+            "SELECT id, email, name, password_hash, role, active, failed_attempts, locked_until, totp_secret, totp_enabled, backup_codes_json, oidc_sub, created_at, last_login_at FROM users ORDER BY created_at ASC",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let out: Vec<oath.model.UserPublic> = []
+    for i in 0..rows.len() {
+        out.push(to_public_user(rows[i]))
+    }
+    out
+}
+
+/// Updates a team member's role ('admin'|'member') or active status.
+pub fn update_member(
+    target_user_id: str,
+    req: oath.model.UpdateMemberReq,
+    actor_email: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.UserPublic needs { sql.Db, std.sys.Clock, SiemSink } fails { oath.model.OathError } {
+    let .Some(u) = fetch_user_by_id(target_user_id)? else {
+        fail .NotFound { message: "Team member not found" }
+    }
+    let new_role = if req.role.trim().is_empty() { u.role.clone() } else { req.role.trim() }
+    if new_role != "admin" && new_role != "member" {
+        fail .BadRequest { message: "Role must be 'admin' or 'member'" }
+    }
+    let new_active: i64 = if req.active < 0 { u.active } else if req.active == 0 { 0 } else { 1 }
+    let _ = try {
+        sql.exec(
+            "UPDATE users SET role = ?, active = ? WHERE id = ?",
+            [sql.text(new_role), sql.int(new_active), sql.text(u.id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    if new_active == 0 {
+        let _ = (try sql.exec("DELETE FROM sessions WHERE user_id = ?", [sql.text(u.id)])).ok()
+    }
+    record_site_audit(SiteAuditInput {
+        event_type: "team.member_updated",
+        actor_email: actor_email.clone(),
+        actor_role: "admin",
+        target_type: "user",
+        target_id: u.id.clone(),
+        detail: "Set ${u.email} role=$new_role active=$new_active",
+        ip: client.ip.clone(),
+    })
+    let .Some(updated) = fetch_user_by_id(target_user_id)? else {
+        fail .Internal { message: "Failed to reload member" }
+    }
+    to_public_user(updated)
+}
+
+/// Initiates an OpenID Connect PKCE (S256) authorization flow and persists short-lived state/verifier.
+pub fn start_oidc_login(base_url: str) -> oath.model.OidcStartRes needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let sec = get_security_settings()?
+    if sec.oidc_enabled == 0 {
+        fail .BadRequest { message: "OIDC SSO is not enabled" }
+    }
+    if sec.oidc_client_id.is_empty() {
+        fail .BadRequest { message: "OIDC client_id is not configured" }
+    }
+    let auth_url = if !sec.oidc_auth_url.is_empty() {
+        sec.oidc_auth_url.clone()
+    } else if !sec.oidc_issuer.is_empty() {
+        "${sec.oidc_issuer}/authorize"
+    } else {
+        fail .BadRequest { message: "OIDC authorization URL or issuer is required" }
+    }
+
+    let state = try { oath.crypto.random_token(16)? } catch { _ => fail .Internal { message: "RNG failure" } }
+    let nonce = try { oath.crypto.random_token(16)? } catch { _ => fail .Internal { message: "RNG failure" } }
+    let verifier = try { oath.crypto.random_token(32)? } catch { _ => fail .Internal { message: "RNG failure" } }
+    let challenge = oath.crypto.pkce_challenge_s256(verifier)
+    let state_hash = oath.crypto.hash_token(state)
+    let expires = add_seconds_rfc3339(10 * 60)
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO oidc_states(state_hash, nonce, code_verifier, expires_at) VALUES(?, ?, ?, ?)",
+            [sql.text(state_hash), sql.text(nonce), sql.text(verifier), sql.text(expires)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let redirect_uri = "$base_url/api/auth/oidc/callback"
+    let sep = if auth_url.contains("?") { "&" } else { "?" }
+    let url = "${auth_url}${sep}response_type=code&client_id=${sec.oidc_client_id}&redirect_uri=${redirect_uri}&scope=openid%20email%20profile&state=$state&nonce=$nonce&code_challenge=$challenge&code_challenge_method=S256"
+
+    oath.model.OidcStartRes { authorize_url: url, state }
+}
+
+pub struct OidcCallbackInput {
+    pub code: str
+    pub state: str
+    pub base_url: str
+}
+
+/// Exchanges OIDC authorization code + PKCE verifier, fetches userinfo, JIT-provisions user, and returns a session.
+pub fn complete_oidc_callback(
+    input: OidcCallbackInput,
+    client: oath.model.ClientMeta,
+) -> oath.model.AuthSessionRes needs { sql.Db, std.sys.Clock, std.sys.Random, SiemSink, OidcClient } fails { oath.model.OathError } {
+    let sec = get_security_settings()?
+    if sec.oidc_enabled == 0 {
+        fail .BadRequest { message: "OIDC SSO is not enabled" }
+    }
+    let state_hash = oath.crypto.hash_token(input.state.trim())
+    let st_opt = try {
+        sql.query_opt<OidcStateRow>(
+            "SELECT state_hash, nonce, code_verifier, expires_at FROM oidc_states WHERE state_hash = ?",
+            [sql.text(state_hash)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(st) = st_opt else {
+        fail .Unauthorized { message: "Invalid or expired OIDC state" }
+    }
+    let _ = (try sql.exec("DELETE FROM oidc_states WHERE state_hash = ?", [sql.text(state_hash)])).ok()
+    if is_past_rfc3339(st.expires_at) {
+        fail .Unauthorized { message: "OIDC login state expired" }
+    }
+
+    let token_url = if !sec.oidc_token_url.is_empty() { sec.oidc_token_url.clone() } else { "${sec.oidc_issuer}/oauth/token" }
+    let userinfo_url = if !sec.oidc_userinfo_url.is_empty() { sec.oidc_userinfo_url.clone() } else { "${sec.oidc_issuer}/userinfo" }
+    let redirect_uri = "${input.base_url}/api/auth/oidc/callback"
+    let form_body = "grant_type=authorization_code&code=${input.code}&redirect_uri=$redirect_uri&client_id=${sec.oidc_client_id}&client_secret=${sec.oidc_client_secret}&code_verifier=${st.code_verifier}"
+
+    let (sub, raw_email, raw_name) = OidcClient.exchange(token_url, userinfo_url, form_body)?
+    let email = lowercase_ascii(raw_email.trim())
+    if !email.contains("@") {
+        fail .Unauthorized { message: "OIDC provider did not return a valid email address" }
+    }
+
+    let user = match fetch_user_by_email(email)? {
+        .Some(existing) => {
+            if existing.active == 0 {
+                fail .Unauthorized { message: "Account is deactivated" }
+            }
+            if existing.oidc_sub.is_empty() && !sub.is_empty() {
+                let _ = (try sql.exec("UPDATE users SET oidc_sub = ? WHERE id = ?", [sql.text(sub), sql.text(existing.id)])).ok()
+            }
+            existing
+        }
+        .None => {
+            let uid_rand = try { oath.crypto.random_token(8)? } catch { _ => fail .Internal { message: "RNG failure" } }
+            let uid = "usr_$uid_rand"
+            let now = now_rfc3339()
+            let role = if user_count()? == 0 { "admin" } else { "member" }
+            let display_name = if raw_name.trim().is_empty() { email.clone() } else { raw_name.trim() }
+            let _ = try {
+                sql.exec(
+                    "INSERT INTO users(id, email, name, password_hash, role, active, oidc_sub, created_at, last_login_at) VALUES(?, ?, ?, '', ?, 1, ?, ?, ?)",
+                    [sql.text(uid), sql.text(email), sql.text(display_name), sql.text(role), sql.text(sub), sql.text(now), sql.text(now)],
+                )?
+            } catch { e => fail map_sql_err(e) }
+            let .Some(created) = fetch_user_by_id(uid)? else {
+                fail .Internal { message: "Failed to load JIT-provisioned OIDC user" }
+            }
+            created
+        }
+    }
+
+    let sess_tok = create_session_for_user(user, client)?
+    record_site_audit(SiteAuditInput {
+        event_type: "auth.oidc_login",
+        actor_email: user.email.clone(),
+        actor_role: user.role.clone(),
+        target_type: "user",
+        target_id: user.id.clone(),
+        detail: "Signed in via OIDC (${sec.oidc_provider_name})",
+        ip: client.ip.clone(),
+    })
+
+    oath.model.AuthSessionRes {
+        user: to_public_user(user),
+        session_token: sess_tok,
+        totp_required: false,
+        message: "Signed in via SSO",
+    }
+}
+
+/// Lists recent site-wide security and compliance audit events (newest first).
+pub fn list_site_audit(limit: i64) -> Vec<oath.model.SiteAuditRow> needs { sql.Db } fails { oath.model.OathError } {
+    let lim = if limit <= 0 || limit > 500 { 200 } else { limit }
+    try {
+        sql.query_as<oath.model.SiteAuditRow>(
+            "SELECT id, event_type, actor_email, actor_role, target_type, target_id, detail, ip, created_at FROM site_audit ORDER BY id DESC LIMIT ?",
+            [sql.int(lim)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+/// Enforces 21 CFR Part 11 requirements before signing: requires signature meaning and password re-auth for team accounts.
+pub fn enforce_part11_before_sign(
+    signer_email: str,
+    req: oath.model.SubmitSignatureReq,
+    client: oath.model.ClientMeta,
+) needs { sql.Db, std.sys.Clock, SiemSink } fails { oath.model.OathError } {
+    let sec = get_security_settings()?
+    if sec.part11_mode == 0 {
+        return
+    }
+    if req.signature_meaning.trim().is_empty() {
+        fail .BadRequest { message: "21 CFR Part 11 mode requires selecting a signature meaning (e.g. Approval, Review, Authorship)" }
+    }
+    if fetch_user_by_email(signer_email)? is .Some(user) {
+        if !user.password_hash.is_empty() {
+            if req.auth_password.is_empty() || !oath.crypto.verify_password(req.auth_password, user.password_hash) {
+                fail .Unauthorized { message: "21 CFR Part 11 requires re-entering your account password to execute a signature" }
+            }
+            record_site_audit(SiteAuditInput {
+                event_type: "part11.reauthenticated",
+                actor_email: user.email,
+                actor_role: user.role,
+                target_type: "signature",
+                target_id: signer_email.clone(),
+                detail: "Verified account password at signing time (meaning: ${req.signature_meaning.trim()})",
+                ip: client.ip.clone(),
+            })
+        }
+    }
+}
+
+/// Runs document retention cleanup (purging closed/completed docs older than retention_days). Blocked in Part 11 mode.
+pub fn run_retention_sweep(
+    actor_email: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.RetentionRunRes needs { sql.Db, std.sys.Clock, SiemSink } fails { oath.model.OathError } {
+    let sec = get_security_settings()?
+    if sec.part11_mode != 0 {
+        return oath.model.RetentionRunRes {
+            purged_documents: 0,
+            retention_days: sec.retention_days,
+            blocked_by_part11: true,
+        }
+    }
+    if sec.retention_days <= 0 {
+        return oath.model.RetentionRunRes {
+            purged_documents: 0,
+            retention_days: 0,
+            blocked_by_part11: false,
+        }
+    }
+    let cutoff = add_seconds_rfc3339(-sec.retention_days * 86_400)
+    let purged = try {
+        sql.exec(
+            "DELETE FROM documents WHERE status IN ('completed', 'declined', 'voided', 'expired') AND created_at < ?",
+            [sql.text(cutoff)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    record_site_audit(SiteAuditInput {
+        event_type: "compliance.retention_sweep",
+        actor_email: actor_email.clone(),
+        actor_role: "admin",
+        target_type: "documents",
+        target_id: "retention",
+        detail: "Purged $purged closed document(s) older than ${sec.retention_days} days",
+        ip: client.ip.clone(),
+    })
+
+    oath.model.RetentionRunRes {
+        purged_documents: purged,
+        retention_days: sec.retention_days,
+        blocked_by_part11: false,
+    }
+}
+
+/// Exports all GDPR personal data associated with a signer email across signers, fields, and audit logs.
+pub fn gdpr_export_signer(
+    raw_email: str,
+    actor_email: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.GdprExportRes needs { sql.Db, std.sys.Clock, SiemSink } fails { oath.model.OathError } {
+    let email = lowercase_ascii(raw_email.trim())
+    if !email.contains("@") {
+        fail .BadRequest { message: "Provide a valid signer email address" }
+    }
+    let signers = try {
+        sql.query_as<oath.model.SignerRow>(
+            "SELECT id, doc_id, name, email, role, recipient_kind, sign_order, token, token_hash, status, verify_method, verified_at, signature_kind, signature_data, signature_font, signer_ip, user_agent, signed_at, declined_reason, consent_text, signature_meaning FROM signers WHERE lower(email) = ?",
+            [sql.text(email)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let fields = try {
+        sql.query_as<oath.model.FieldRow>(
+            "SELECT f.id, f.doc_id, f.signer_id, f.field_type, f.label, f.page, f.x, f.y, f.width, f.height, f.required, f.options_csv, f.value, f.value_meta, f.filled_at FROM fields f INNER JOIN signers s ON s.id = f.signer_id WHERE lower(s.email) = ?",
+            [sql.text(email)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let like_pat = "%$email%"
+    let audit = try {
+        sql.query_as<oath.model.AuditRow>(
+            "SELECT id, doc_id, seq, event_type, actor, detail, created_at, prev_hash, event_hash FROM audit_events WHERE lower(actor) LIKE ? OR lower(detail) LIKE ? ORDER BY created_at ASC",
+            [sql.text(like_pat), sql.text(like_pat)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let doc_set: Set<str> = Set.new()
+    for i in 0..signers.len() {
+        let _ = doc_set.insert(signers[i].doc_id.clone())
+    }
+
+    record_site_audit(SiteAuditInput {
+        event_type: "gdpr.export",
+        actor_email: actor_email.clone(),
+        actor_role: "admin",
+        target_type: "signer",
+        target_id: email.clone(),
+        detail: "Exported GDPR data bundle (${signers.len()} signer records, ${fields.len()} fields)",
+        ip: client.ip.clone(),
+    })
+
+    oath.model.GdprExportRes {
+        email,
+        exported_at: now_rfc3339(),
+        document_count: doc_set.len().to_i64(),
+        signer_records: signers,
+        field_records: fields,
+        audit_records: audit,
+    }
+}
+
+/// Anonymizes a signer's personal data for GDPR Right-to-Erasure (blocked in 21 CFR Part 11 mode).
+pub fn gdpr_erase_signer(
+    req: oath.model.GdprEraseReq,
+    actor_email: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.GdprEraseRes needs { sql.Db, std.sys.Clock, SiemSink } fails { oath.model.OathError } {
+    if !req.confirm {
+        fail .BadRequest { message: "Explicit confirmation is required before erasing personal data" }
+    }
+    let sec = get_security_settings()?
+    if sec.part11_mode != 0 {
+        fail .Conflict { message: "GDPR erasure is blocked while 21 CFR Part 11 immutable record mode is enabled" }
+    }
+    let email = lowercase_ascii(req.email.trim())
+    if !email.contains("@") {
+        fail .BadRequest { message: "Provide a valid signer email address" }
+    }
+    let anon_hash = oath.crypto.sha256_str("gdpr:$email")
+    let anon_tag = anon_hash[0..12].clone()
+    let redacted_email = "redacted-$anon_tag@erased.invalid"
+
+    let fields_wiped = try {
+        sql.exec(
+            "UPDATE fields SET value = '[REDACTED]', value_meta = '' WHERE signer_id IN (SELECT id FROM signers WHERE lower(email) = ?)",
+            [sql.text(email)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let signers_wiped = try {
+        sql.exec(
+            "UPDATE signers SET name = 'Redacted Signer', email = ?, signature_data = '[REDACTED]', signer_ip = '0.0.0.0', user_agent = 'redacted', consent_text = '[REDACTED]' WHERE lower(email) = ?",
+            [sql.text(redacted_email), sql.text(email)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    record_site_audit(SiteAuditInput {
+        event_type: "gdpr.erase",
+        actor_email: actor_email.clone(),
+        actor_role: "admin",
+        target_type: "signer",
+        target_id: anon_tag,
+        detail: "Anonymized $signers_wiped signer record(s) and $fields_wiped field(s)",
+        ip: client.ip.clone(),
+    })
+
+    oath.model.GdprEraseRes {
+        email,
+        anonymized_signers: signers_wiped,
+        anonymized_fields: fields_wiped,
+        message: "Anonymized $signers_wiped signer record(s) and $fields_wiped field(s)",
+    }
+}

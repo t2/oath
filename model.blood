@@ -1,0 +1,742 @@
+namespace oath.model
+
+@derive(Show)
+pub enum OathError {
+    NotFound { message: str }
+    BadRequest { message: str }
+    Conflict { message: str }
+    Unauthorized { message: str }
+    Internal { message: str }
+}
+
+@derive(sql.Row, std.Json)
+pub struct DocumentRow {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub filename: str
+    pub mime_type: str
+    pub content_text: str
+    pub content_data_url: str
+    pub content_sha256: str
+    pub status: str
+    pub sequential: i64
+    pub created_by: str
+    pub created_at: str
+    pub sent_at: str
+    pub expires_at: str
+    pub reminder_days: i64
+    pub last_reminded_at: str
+    pub completed_at: str
+    pub delete_scheduled_at: str
+    pub seal_hash: str
+    pub owner_user_id: str = ""
+}
+
+@derive(sql.Row, std.Json)
+pub struct SignerRow {
+    pub id: str
+    pub doc_id: str
+    pub name: str
+    pub email: str
+    pub role: str
+    pub recipient_kind: str
+    pub sign_order: i64
+    pub token: str
+    pub token_hash: str
+    pub status: str
+    pub verify_method: str
+    pub verified_at: str
+    pub signature_kind: str
+    pub signature_data: str
+    pub signature_font: str
+    pub signer_ip: str
+    pub user_agent: str
+    pub signed_at: str
+    pub declined_reason: str
+    pub consent_text: str
+    pub signature_meaning: str = ""
+}
+
+@derive(sql.Row, std.Json)
+pub struct FieldRow {
+    pub id: str
+    pub doc_id: str
+    pub signer_id: str
+    pub field_type: str
+    pub label: str
+    pub page: i64
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub required: i64
+    pub options_csv: str
+    pub value: str
+    pub value_meta: str
+    pub filled_at: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct AuditRow {
+    pub id: i64
+    pub doc_id: str
+    pub seq: i64
+    pub event_type: str
+    pub actor: str
+    pub detail: str
+    pub created_at: str
+    pub prev_hash: str
+    pub event_hash: str
+}
+
+@derive(std.Json)
+pub struct PublicSigner {
+    pub id: str
+    pub name: str
+    pub email: str
+    pub role: str
+    pub recipient_kind: str
+    pub sign_order: i64
+    pub status: str
+    pub verify_method: str
+    pub verified_at: str
+    pub signature_kind: str
+    pub signed_at: str
+    pub is_current: bool
+}
+
+@derive(std.Json)
+pub struct DocumentSummary {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub filename: str
+    pub mime_type: str
+    pub content_sha256: str
+    pub status: str
+    pub sequential: bool
+    pub created_by: str
+    pub created_at: str
+    pub expires_at: str
+    pub reminder_days: i64
+    pub completed_at: str
+    pub delete_scheduled_at: str
+    pub seal_hash: str
+    pub signed_count: i64
+    pub total_signers: i64
+    pub cc_count: i64
+    pub field_count: i64
+    pub next_signer_name: str
+    pub next_signer_token: str
+    pub owner_user_id: str = ""
+}
+
+@derive(std.Json)
+pub struct DocumentDetail {
+    pub document: DocumentRow
+    pub signers: Vec<SignerRow>
+    pub fields: Vec<FieldRow>
+    pub audit: Vec<AuditRow>
+    pub integrity_ok: bool
+    pub integrity_note: str
+}
+
+@derive(std.Json)
+pub struct SigningView {
+    pub document: DocumentRow
+    pub signer: SignerRow
+    pub participants: Vec<PublicSigner>
+    pub fields: Vec<FieldRow>
+    pub can_sign: bool
+    pub waiting_on: str
+    pub verification_required: bool
+    pub verify_method: str
+    pub integrity_ok: bool
+    pub part11_mode: bool = false
+}
+
+@derive(std.Json)
+pub struct VerifyResult {
+    pub doc_id: str
+    pub chain_valid: bool
+    pub seal_valid: bool
+    pub content_checked: bool
+    pub content_matches: bool
+    pub event_count: i64
+    pub expected_sha256: str
+    pub actual_sha256: str
+    pub seal_hash: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct PublicVerifyMatch {
+    pub found: bool
+    pub match_kind: str
+    pub doc_id: str
+    pub title: str
+    pub filename: str
+    pub status: str
+    pub created_by: str
+    pub created_at: str
+    pub completed_at: str
+    pub content_sha256: str
+    pub seal_hash: str
+    pub chain_valid: bool
+    pub seal_valid: bool
+    pub event_count: i64
+    pub signers: Vec<PublicSigner>
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct OtpChallengeResponse {
+    pub sent: bool
+    pub destination: str
+    pub expires_at: str
+    pub preview_code: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ReminderResponse {
+    pub doc_id: str
+    pub reminded_count: i64
+    pub reminded_at: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct HealthResponse {
+    pub status: str
+    pub app: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct CreateSignerInput {
+    pub name: str
+    pub email: str
+    pub role: str = "Signer"
+    pub recipient_kind: str = "signer"
+    pub sign_order: i64 = 0
+    pub verify_method: str = "none"
+    pub access_code: str = ""
+}
+
+@derive(std.Json)
+pub struct FieldInput {
+    pub id: str = ""
+    pub signer_id: str = ""
+    pub signer_index: i64 = 0
+    pub field_type: str
+    pub label: str = ""
+    pub page: i64 = 1
+    pub x: f64 = 10.0
+    pub y: f64 = 72.0
+    pub width: f64 = 28.0
+    pub height: f64 = 8.0
+    pub required: bool = true
+    pub options_csv: str = ""
+}
+
+@derive(std.Json)
+pub struct CreateDocumentReq {
+    pub title: str
+    pub description: str = ""
+    pub filename: str = ""
+    pub mime_type: str = "text/plain"
+    pub content_text: str = ""
+    pub content_data_url: str = ""
+    pub created_by: str = "Document Owner"
+    pub sequential: bool = true
+    pub send_now: bool = true
+    pub deadline_days: i64 = 30
+    pub reminder_days: i64 = 0
+    pub signers: Vec<CreateSignerInput>
+    pub fields: Vec<FieldInput> = []
+    pub owner_user_id: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateFieldsReq {
+    pub fields: Vec<FieldInput>
+}
+
+@derive(Copy, std.Json)
+pub struct UpdateSettingsReq {
+    pub deadline_days: i64 = 30
+    pub reminder_days: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CorrectSignerReq {
+    pub name: str
+    pub email: str
+}
+
+@derive(std.Json)
+pub struct VerifyCodeReq {
+    pub code: str
+}
+
+@derive(std.Json)
+pub struct FieldValueInput {
+    pub field_id: str
+    pub value: str
+    pub value_meta: str = ""
+}
+
+@derive(std.Json)
+pub struct SubmitSignatureReq {
+    pub signature_kind: str = "type"
+    pub signature_data: str = ""
+    pub signature_font: str = "serif"
+    pub consent_accepted: bool
+    pub consent_text: str = "I agree to be legally bound by this electronic signature and acknowledge the document hash."
+    pub field_values: Vec<FieldValueInput> = []
+    pub signature_meaning: str = ""
+    pub auth_password: str = ""
+}
+
+@derive(std.Json)
+pub struct DeclineReq {
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct VerifyContentReq {
+    pub content_text: str = ""
+    pub content_data_url: str = ""
+}
+
+@derive(std.Json)
+pub struct PublicVerifyReq {
+    pub sha256: str
+}
+
+pub struct ClientMeta {
+    pub ip: str = "127.0.0.1"
+    pub user_agent: str = "unknown"
+}
+
+@derive(sql.Row, std.Json)
+pub struct BrandingConfig {
+    pub org_name: str = "Oath"
+    pub logo_url: str = ""
+    pub brand_color: str = "#111111"
+    pub support_email: str = ""
+    pub terms_url: str = ""
+    pub privacy_url: str = ""
+    pub email_from: str = "Oath <onboarding@resend.dev>"
+    pub disclosure_text: str = "This self-hosted Oath instance provides simple electronic signatures with consent capture, optional identity checks, and SHA-256 hash-chained audit records for ordinary business agreements (such as NDAs, statements of work, offer letters, and approvals). It is not legal advice and is not intended for wills, court orders, real estate transfers requiring notarization, or regulated PHI without independent validation."
+}
+
+@derive(sql.Row, std.Json)
+pub struct TemplateRow {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub filename: str
+    pub mime_type: str
+    pub content_text: str
+    pub content_data_url: str
+    pub content_sha256: str
+    pub visibility: str
+    pub created_by: str
+    pub created_at: str
+    pub deadline_days: i64
+    pub reminder_days: i64
+}
+
+@derive(sql.Row, std.Json)
+pub struct TemplateRoleRow {
+    pub id: str
+    pub template_id: str
+    pub role_name: str
+    pub recipient_kind: str
+    pub sign_order: i64
+    pub verify_method: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct TemplateFieldRow {
+    pub id: str
+    pub template_id: str
+    pub role_id: str
+    pub field_type: str
+    pub label: str
+    pub page: i64
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub required: i64
+    pub options_csv: str
+}
+
+@derive(std.Json)
+pub struct TemplateSummary {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub filename: str
+    pub visibility: str
+    pub created_by: str
+    pub created_at: str
+    pub role_count: i64
+    pub field_count: i64
+}
+
+@derive(std.Json)
+pub struct TemplateDetail {
+    pub template: TemplateRow
+    pub roles: Vec<TemplateRoleRow>
+    pub fields: Vec<TemplateFieldRow>
+}
+
+@derive(std.Json)
+pub struct CreateTemplateRoleInput {
+    pub role_name: str
+    pub recipient_kind: str = "signer"
+    pub sign_order: i64 = 1
+    pub verify_method: str = "none"
+}
+
+@derive(std.Json)
+pub struct CreateTemplateFieldInput {
+    pub role_index: i64 = 0
+    pub field_type: str
+    pub label: str = ""
+    pub page: i64 = 1
+    pub x: f64 = 10.0
+    pub y: f64 = 72.0
+    pub width: f64 = 28.0
+    pub height: f64 = 8.0
+    pub required: bool = true
+    pub options_csv: str = ""
+}
+
+@derive(std.Json)
+pub struct CreateTemplateReq {
+    pub name: str
+    pub description: str = ""
+    pub filename: str = "template.txt"
+    pub mime_type: str = "text/plain"
+    pub content_text: str = ""
+    pub content_data_url: str = ""
+    pub visibility: str = "team"
+    pub created_by: str = "Document Owner"
+    pub deadline_days: i64 = 30
+    pub reminder_days: i64 = 3
+    pub roles: Vec<CreateTemplateRoleInput>
+    pub fields: Vec<CreateTemplateFieldInput> = []
+}
+
+@derive(std.Json)
+pub struct SaveAsTemplateReq {
+    pub name: str = ""
+    pub visibility: str = "team"
+}
+
+@derive(std.Json)
+pub struct UseTemplateSignerInput {
+    pub role_id: str = ""
+    pub name: str
+    pub email: str
+    pub access_code: str = ""
+}
+
+@derive(std.Json)
+pub struct UseTemplateReq {
+    pub title: str = ""
+    pub created_by: str = "Document Owner"
+    pub send_now: bool = false
+    pub signers: Vec<UseTemplateSignerInput>
+}
+
+@derive(std.Json)
+pub struct BulkSendReq {
+    pub csv_text: str
+    pub created_by: str = "Document Owner"
+    pub send_now: bool = true
+}
+
+@derive(std.Json)
+pub struct BulkSendResult {
+    pub created_count: i64
+    pub failed_count: i64
+    pub doc_ids: Vec<str>
+    pub errors: Vec<str>
+}
+
+@derive(sql.Row, std.Json)
+pub struct OutboxEmailRow {
+    pub id: i64
+    pub doc_id: str
+    pub to_email: str
+    pub to_name: str
+    pub subject: str
+    pub body_text: str
+    pub provider: str
+    pub status: str
+    pub error_msg: str
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct RuntimeInfo {
+    pub base_url: str
+    pub trust_proxy: bool
+    pub email_provider: str
+    pub branding: BrandingConfig
+    pub auth_enabled: bool = false
+    pub setup_required: bool = true
+    pub oidc_enabled: bool = false
+    pub oidc_provider_name: str = ""
+    pub oidc_disable_password: bool = false
+    pub part11_mode: bool = false
+    pub require_2fa: bool = false
+    pub signup_policy: str = "open"
+    pub current_user: Option<UserPublic> = .None
+}
+
+// =========================================================================
+// Milestone 3 — Team Accounts, 2FA, OIDC SSO, SIEM, Retention, GDPR, Part 11
+// =========================================================================
+
+@derive(sql.Row, std.Json)
+pub struct UserRow {
+    pub id: str
+    pub email: str
+    pub name: str
+    pub password_hash: str
+    pub role: str
+    pub active: i64
+    pub failed_attempts: i64
+    pub locked_until: str
+    pub totp_secret: str
+    pub totp_enabled: i64
+    pub backup_codes_json: str
+    pub oidc_sub: str
+    pub created_at: str
+    pub last_login_at: str
+}
+
+@derive(std.Json)
+pub struct UserPublic {
+    pub id: str
+    pub email: str
+    pub name: str
+    pub role: str
+    pub active: bool
+    pub totp_enabled: bool
+    pub oidc_linked: bool
+    pub created_at: str
+    pub last_login_at: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct SecuritySettings {
+    pub signup_policy: str = "open"
+    pub allowed_domain: str = ""
+    pub require_2fa: i64 = 0
+    pub idle_timeout_mins: i64 = 480
+    pub retention_days: i64 = 0
+    pub part11_mode: i64 = 0
+    pub siem_stdout: i64 = 0
+    pub embed_allowed_origins: str = ""
+    pub oidc_enabled: i64 = 0
+    pub oidc_provider_name: str = "SSO"
+    pub oidc_issuer: str = ""
+    pub oidc_client_id: str = ""
+    pub oidc_client_secret: str = ""
+    pub oidc_auth_url: str = ""
+    pub oidc_token_url: str = ""
+    pub oidc_userinfo_url: str = ""
+    pub oidc_disable_password: i64 = 0
+}
+
+@derive(std.Json)
+pub struct SetupAdminReq {
+    pub name: str
+    pub email: str
+    pub password: str
+    pub setup_token: str = ""
+}
+
+@derive(std.Json)
+pub struct RegisterUserReq {
+    pub name: str
+    pub email: str
+    pub password: str
+    pub role: str = "member"
+}
+
+@derive(std.Json)
+pub struct LoginReq {
+    pub email: str
+    pub password: str
+    pub totp_code: str = ""
+}
+
+@derive(std.Json)
+pub struct AuthSessionRes {
+    pub user: UserPublic
+    pub session_token: str
+    pub totp_required: bool = false
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct TotpSetupRes {
+    pub secret: str
+    pub otpauth_uri: str
+    pub backup_codes: Vec<str>
+}
+
+@derive(std.Json)
+pub struct TotpConfirmReq {
+    pub code: str
+}
+
+@derive(std.Json)
+pub struct UpdateMemberReq {
+    pub role: str = ""
+    pub active: i64 = -1
+}
+
+@derive(std.Json)
+pub struct OidcStartRes {
+    pub authorize_url: str
+    pub state: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct SiteAuditRow {
+    pub id: i64
+    pub event_type: str
+    pub actor_email: str
+    pub actor_role: str
+    pub target_type: str
+    pub target_id: str
+    pub detail: str
+    pub ip: str
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct GdprExportRes {
+    pub email: str
+    pub exported_at: str
+    pub document_count: i64
+    pub signer_records: Vec<SignerRow>
+    pub field_records: Vec<FieldRow>
+    pub audit_records: Vec<AuditRow>
+}
+
+@derive(std.Json)
+pub struct GdprEraseReq {
+    pub email: str
+    pub confirm: bool = false
+}
+
+@derive(std.Json)
+pub struct GdprEraseRes {
+    pub email: str
+    pub anonymized_signers: i64
+    pub anonymized_fields: i64
+    pub message: str
+}
+
+@derive(Copy, std.Json)
+pub struct RetentionRunRes {
+    pub purged_documents: i64
+    pub retention_days: i64
+    pub blocked_by_part11: bool
+}
+
+// =========================================================================
+// Milestone 4 — API v1 Keys, Signed Webhooks, Delivery History
+// =========================================================================
+
+@derive(sql.Row, std.Json)
+pub struct ApiKeyRow {
+    pub id: str
+    pub name: str
+    pub key_prefix: str
+    pub key_hash: str
+    pub scopes: str
+    pub created_by: str
+    pub created_at: str
+    pub last_used_at: str
+    pub revoked_at: str
+}
+
+@derive(std.Json)
+pub struct ApiKeyPublic {
+    pub id: str
+    pub name: str
+    pub key_prefix: str
+    pub scopes: str
+    pub created_by: str
+    pub created_at: str
+    pub last_used_at: str
+    pub revoked_at: str
+    pub active: bool
+}
+
+@derive(std.Json)
+pub struct CreateApiKeyReq {
+    pub name: str
+    pub scopes: str = "documents:write,templates:write,webhooks:write"
+}
+
+@derive(std.Json)
+pub struct CreateApiKeyRes {
+    pub key: ApiKeyPublic
+    pub raw_key: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct WebhookRow {
+    pub id: str
+    pub url: str
+    pub secret: str
+    pub events_csv: str
+    pub active: i64
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(std.Json)
+pub struct CreateWebhookReq {
+    pub url: str
+    pub events_csv: str = "sent,viewed,signed,completed,declined,voided,expired"
+    pub secret: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateWebhookReq {
+    pub url: str = ""
+    pub events_csv: str = ""
+    pub active: i64 = -1
+}
+
+@derive(sql.Row, std.Json)
+pub struct WebhookDeliveryRow {
+    pub id: str
+    pub webhook_id: str
+    pub event_type: str
+    pub doc_id: str
+    pub payload_json: str
+    pub signature_header: str
+    pub status_code: i64
+    pub status: str
+    pub response_body: str
+    pub attempt_count: i64
+    pub created_at: str
+    pub next_retry_at: str
+}

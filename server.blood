@@ -1,0 +1,1607 @@
+namespace oath.server
+
+pub struct ServerConfig {
+    pub base_url: str = "http://127.0.0.1:8080"
+    pub trust_proxy: bool = false
+    pub setup_token: str = ""
+}
+
+priv const R_UI_HOME: u32 = 1
+priv const R_UI_NEW: u32 = 2
+priv const R_UI_DOC: u32 = 3
+priv const R_UI_PREPARE: u32 = 4
+priv const R_UI_SIGN: u32 = 5
+priv const R_UI_VERIFY: u32 = 6
+priv const R_UI_TEMPLATES: u32 = 7
+priv const R_UI_TEMPLATE_DETAIL: u32 = 8
+priv const R_UI_SETTINGS: u32 = 9
+priv const R_UI_OUTBOX: u32 = 10
+priv const R_UI_DISCLOSURE: u32 = 11
+priv const R_UI_SETUP: u32 = 12
+priv const R_UI_LOGIN: u32 = 13
+priv const R_UI_TEAM: u32 = 14
+priv const R_UI_DEVELOPERS: u32 = 15
+
+priv const R_CERT: u32 = 16
+priv const R_LOGO_SVG: u32 = 17
+priv const R_FAVICON_SVG: u32 = 18
+priv const R_ILLUS_SVG: u32 = 19
+priv const R_VENDOR_PDF_JS: u32 = 20
+priv const R_VENDOR_PDF_WORKER: u32 = 21
+
+priv const R_HEALTH: u32 = 25
+priv const R_RUNTIME: u32 = 26
+priv const R_GET_BRANDING: u32 = 27
+priv const R_PUT_BRANDING: u32 = 28
+priv const R_PUBLIC_VERIFY: u32 = 29
+priv const R_LIST_OUTBOX: u32 = 30
+
+priv const R_LIST_DOCS: u32 = 31
+priv const R_CREATE_DOC: u32 = 32
+priv const R_GET_DOC: u32 = 33
+priv const R_SAVE_FIELDS: u32 = 34
+priv const R_SEND_DOC: u32 = 35
+priv const R_UPDATE_SETTINGS: u32 = 36
+priv const R_REMIND_DOC: u32 = 37
+priv const R_COPY_DOC: u32 = 38
+priv const R_VOID_DOC: u32 = 39
+priv const R_DELETE_DOC: u32 = 40
+priv const R_CANCEL_DELETE: u32 = 41
+priv const R_VERIFY_DOC: u32 = 42
+priv const R_AUDIT_CSV: u32 = 43
+priv const R_SIGNED_PDF: u32 = 44
+priv const R_CORRECT_SIGNER: u32 = 45
+priv const R_SAVE_AS_TEMPLATE: u32 = 46
+
+priv const R_LIST_TEMPLATES: u32 = 50
+priv const R_CREATE_TEMPLATE: u32 = 51
+priv const R_GET_TEMPLATE: u32 = 52
+priv const R_DELETE_TEMPLATE: u32 = 53
+priv const R_USE_TEMPLATE: u32 = 54
+priv const R_BULK_SEND: u32 = 55
+
+priv const R_GET_SIGN: u32 = 60
+priv const R_REQUEST_OTP: u32 = 61
+priv const R_VERIFY_CODE: u32 = 62
+priv const R_POST_SIGN: u32 = 63
+priv const R_POST_DECLINE: u32 = 64
+
+// Milestone 3 — Auth, 2FA, OIDC, Team, Security, SIEM, GDPR, Retention
+priv const R_AUTH_SETUP: u32 = 70
+priv const R_AUTH_REGISTER: u32 = 71
+priv const R_AUTH_LOGIN: u32 = 72
+priv const R_AUTH_LOGOUT: u32 = 73
+priv const R_AUTH_ME: u32 = 74
+priv const R_AUTH_2FA_SETUP: u32 = 75
+priv const R_AUTH_2FA_CONFIRM: u32 = 76
+priv const R_AUTH_2FA_DISABLE: u32 = 77
+priv const R_AUTH_OIDC_START: u32 = 78
+priv const R_AUTH_OIDC_CALLBACK: u32 = 79
+
+priv const R_TEAM_LIST: u32 = 80
+priv const R_TEAM_CREATE: u32 = 81
+priv const R_TEAM_UPDATE: u32 = 82
+priv const R_SEC_GET: u32 = 83
+priv const R_SEC_PUT: u32 = 84
+priv const R_SITE_AUDIT: u32 = 85
+priv const R_RETENTION_RUN: u32 = 86
+priv const R_GDPR_EXPORT: u32 = 87
+priv const R_GDPR_ERASE: u32 = 88
+
+// Milestone 4 — API Keys, Webhooks, OpenAPI, REST API v1
+priv const R_KEYS_LIST: u32 = 90
+priv const R_KEYS_CREATE: u32 = 91
+priv const R_KEYS_REVOKE: u32 = 92
+priv const R_WH_LIST: u32 = 93
+priv const R_WH_CREATE: u32 = 94
+priv const R_WH_UPDATE: u32 = 95
+priv const R_WH_DELETE: u32 = 96
+priv const R_WH_TEST: u32 = 97
+priv const R_WH_DELIVERIES: u32 = 98
+priv const R_WH_RETRY: u32 = 99
+
+priv const R_V1_OPENAPI: u32 = 100
+priv const R_V1_LIST_DOCS: u32 = 101
+priv const R_V1_CREATE_DOC: u32 = 102
+priv const R_V1_GET_DOC: u32 = 103
+priv const R_V1_SAVE_FIELDS: u32 = 104
+priv const R_V1_SEND_DOC: u32 = 105
+priv const R_V1_VOID_DOC: u32 = 106
+priv const R_V1_SIGNED_PDF: u32 = 107
+priv const R_V1_AUDIT_CSV: u32 = 108
+priv const R_V1_LIST_TPL: u32 = 109
+priv const R_V1_CREATE_TPL: u32 = 110
+priv const R_V1_USE_TPL: u32 = 111
+priv const R_V1_BULK_SEND: u32 = 112
+priv const R_V1_LIST_WH: u32 = 113
+priv const R_V1_CREATE_WH: u32 = 114
+priv const R_V1_VERIFY: u32 = 115
+
+priv fn html_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn svg_response(move body: str) -> http.Response {
+    http.Response.text(200, move body)
+        .with_content_type("image/svg+xml; charset=utf-8")
+        .with_header("Cache-Control", "public, max-age=3600")
+}
+
+priv fn api_json<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response.json(status, value)
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn err_response(err: oath.model.OathError) -> http.Response {
+    match err {
+        .NotFound { message } => http.Response.error_json(404, "not_found", message)
+        .BadRequest { message } => http.Response.error_json(400, "bad_request", message)
+        .Conflict { message } => http.Response.error_json(409, "conflict", message)
+        .Unauthorized { message } => http.Response.error_json(401, "unauthorized", message)
+        .Internal { message } => http.Response.error_json(500, "internal_error", message)
+    }
+}
+
+priv fn client_meta_of(req: http.Request, trust_proxy: bool) -> oath.model.ClientMeta {
+    let ip = if trust_proxy {
+        req.header("x-forwarded-for") ?? "127.0.0.1"
+    } else {
+        "127.0.0.1"
+    }
+    oath.model.ClientMeta {
+        ip,
+        user_agent: req.header("user-agent") ?? "unknown",
+    }
+}
+
+priv fn load_branding_or_default() -> oath.model.BrandingConfig needs { sql.Db } {
+    oath.templates.get_branding() ?? oath.model.BrandingConfig {}
+}
+
+priv fn load_security_or_default() -> oath.model.SecuritySettings needs { sql.Db } {
+    oath.auth.get_security_settings() ?? oath.model.SecuritySettings {}
+}
+
+priv fn serve_vendor_js(path: str) -> http.Response needs { std.sys.Fs } {
+    let bytes_opt = (try std.sys.Fs.read(path)).ok()
+    if bytes_opt is .Some(bytes) {
+        http.Response.bytes(200, move bytes)
+            .with_content_type("application/javascript; charset=utf-8")
+            .with_header("Cache-Control", "public, max-age=86400")
+    } else {
+        http.Response.status_json(404)
+    }
+}
+
+priv fn extract_cookie(req: http.Request, name: str) -> str {
+    let .Some(hdr) = req.header("cookie") else { return "" }
+    let parts = hdr.split(";")
+    let prefix = "$name="
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.starts_with(prefix) {
+            return item[prefix.len()..].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn extract_query_param(req: http.Request, key: str) -> str {
+    let q = (try std.text.from_utf8_slice(req.query())).ok() ?? ""
+    if q.is_empty() { return "" }
+    let pairs = q.split("&")
+    let prefix = "$key="
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if p.starts_with(prefix) {
+            let raw = p[prefix.len()..]
+            let dec = ""
+            std.enc.push_percent_decode_form_lossy(mut dec, raw)
+            return dec
+        }
+    }
+    ""
+}
+
+priv fn session_cookie_header(token: str, base_url: str, clear: bool) -> str {
+    let secure = if base_url.starts_with("https://") { "; Secure" } else { "" }
+    if clear {
+        "oath_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0$secure"
+    } else {
+        "oath_session=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800$secure"
+    }
+}
+
+priv struct AuthContext {
+    auth_enforced: bool
+    user: Option<oath.model.UserPublic>
+    api_key: Option<oath.model.ApiKeyPublic>
+}
+
+priv fn resolve_auth(req: http.Request) -> AuthContext needs { sql.Db, std.sys.Clock } {
+    let count = (try oath.auth.user_count()).ok() ?? 0
+    let enforced = count > 0
+
+    let api_key: Option<oath.model.ApiKeyPublic> = .None
+    let user: Option<oath.model.UserPublic> = .None
+
+    if req.bearer() is .Some(bearer) {
+        if bearer.starts_with("oath_sk_") {
+            api_key = (try oath.dev.authenticate_api_key(bearer)).ok() ?? .None
+        } else {
+            user = (try oath.auth.authenticate_session(bearer)).ok() ?? .None
+        }
+    }
+
+    if user is .None {
+        let cookie_tok = extract_cookie(req, "oath_session")
+        if !cookie_tok.is_empty() {
+            user = (try oath.auth.authenticate_session(cookie_tok)).ok() ?? .None
+        }
+    }
+
+    AuthContext { auth_enforced: enforced, user, api_key }
+}
+
+priv fn check_workspace_access(ctx: AuthContext) -> Option<http.Response> {
+    if !ctx.auth_enforced { return .None }
+    if ctx.user is .Some(_) || ctx.api_key is .Some(_) { return .None }
+    .Some(http.Response.error_json(401, "unauthorized", "Authentication required — please sign in at /login"))
+}
+
+priv fn check_admin_access(ctx: AuthContext) -> Option<http.Response> {
+    if !ctx.auth_enforced { return .None }
+    if ctx.api_key is .Some(_) { return .None }
+    if ctx.user is .Some(u) {
+        if u.role == "admin" { return .None }
+        return .Some(http.Response.error_json(403, "forbidden", "Admin privileges are required for this action"))
+    }
+    .Some(http.Response.error_json(401, "unauthorized", "Admin authentication required"))
+}
+
+priv fn check_v1_api_access(ctx: AuthContext) -> Option<http.Response> {
+    if ctx.api_key is .Some(_) { return .None }
+    if ctx.user is .Some(u) && u.role == "admin" { return .None }
+    .Some(http.Response.error_json(401, "unauthorized", "Valid Authorization: Bearer oath_sk_... API key required"))
+}
+
+priv fn actor_email_of(ctx: AuthContext) -> str {
+    if ctx.user is .Some(u) { return u.email.clone() }
+    if ctx.api_key is .Some(k) { return "apikey:${k.name}" }
+    "owner@local"
+}
+
+priv fn actor_user_id_of(ctx: AuthContext) -> str {
+    if ctx.user is .Some(u) { return u.id.clone() }
+    ""
+}
+
+priv fn serve_signed_pdf(doc_id: str) -> http.Response needs { sql.Db, std.sys.Clock } {
+    try {
+        let detail = oath.store.get_document(doc_id)?
+        let branding = load_branding_or_default()
+        let pdf_bytes = oath.pdf.render_signed_pdf(detail, branding)
+        http.Response.bytes(200, move pdf_bytes)
+            .with_content_type("application/pdf")
+            .with_header("Content-Disposition", "attachment; filename=\"$doc_id-signed.pdf\"")
+            .with_header("Cache-Control", "no-store")
+    } catch { e => err_response(e) }
+}
+
+priv fn serve_audit_csv(doc_id: str) -> http.Response needs { sql.Db } {
+    try {
+        let csv = oath.store.export_audit_csv(doc_id)?
+        http.Response.text(200, move csv)
+            .with_content_type("text/csv; charset=utf-8")
+            .with_header("Content-Disposition", "attachment; filename=\"$doc_id-audit.csv\"")
+            .with_header("Cache-Control", "no-store")
+    } catch { e => err_response(e) }
+}
+
+/// Composable HTTP application layer for Oath covering Milestones 1-4.
+pub layer OathApp(cfg: ServerConfig): http.App needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    oath.mail.Mailer,
+    oath.dev.WebhookSender,
+    oath.auth.SiemSink,
+    oath.auth.OidcClient,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", R_UI_HOME)?
+        b.add(.Get, "/new", R_UI_NEW)?
+        b.add(.Get, "/verify", R_UI_VERIFY)?
+        b.add(.Get, "/templates", R_UI_TEMPLATES)?
+        b.add(.Get, "/templates/{id}", R_UI_TEMPLATE_DETAIL)?
+        b.add(.Get, "/settings", R_UI_SETTINGS)?
+        b.add(.Get, "/outbox", R_UI_OUTBOX)?
+        b.add(.Get, "/electronic-signatures", R_UI_DISCLOSURE)?
+        b.add(.Get, "/setup", R_UI_SETUP)?
+        b.add(.Get, "/login", R_UI_LOGIN)?
+        b.add(.Get, "/team", R_UI_TEAM)?
+        b.add(.Get, "/developers", R_UI_DEVELOPERS)?
+        b.add(.Get, "/doc/{id}", R_UI_DOC)?
+        b.add(.Get, "/doc/{id}/prepare", R_UI_PREPARE)?
+        b.add(.Get, "/sign/{token}", R_UI_SIGN)?
+
+        b.add(.Get, "/cert/{id}", R_CERT)?
+        b.add(.Get, "/logo.svg", R_LOGO_SVG)?
+        b.add(.Get, "/favicon.svg", R_FAVICON_SVG)?
+        b.add(.Get, "/illustration.svg", R_ILLUS_SVG)?
+        b.add(.Get, "/vendor/pdf.min.js", R_VENDOR_PDF_JS)?
+        b.add(.Get, "/vendor/pdf.worker.min.js", R_VENDOR_PDF_WORKER)?
+
+        b.add(.Get, "/api/health", R_HEALTH)?
+        b.add(.Get, "/api/runtime", R_RUNTIME)?
+        b.add(.Get, "/api/branding", R_GET_BRANDING)?
+        b.add(.Put, "/api/branding", R_PUT_BRANDING)?
+        b.add(.Post, "/api/verify", R_PUBLIC_VERIFY)?
+        b.add(.Get, "/api/outbox", R_LIST_OUTBOX)?
+
+        b.add(.Get, "/api/documents", R_LIST_DOCS)?
+        b.add(.Post, "/api/documents", R_CREATE_DOC)?
+        b.add(.Get, "/api/documents/{id}", R_GET_DOC)?
+        b.add(.Put, "/api/documents/{id}/fields", R_SAVE_FIELDS)?
+        b.add(.Post, "/api/documents/{id}/send", R_SEND_DOC)?
+        b.add(.Patch, "/api/documents/{id}/settings", R_UPDATE_SETTINGS)?
+        b.add(.Post, "/api/documents/{id}/remind", R_REMIND_DOC)?
+        b.add(.Post, "/api/documents/{id}/copy", R_COPY_DOC)?
+        b.add(.Post, "/api/documents/{id}/void", R_VOID_DOC)?
+        b.add(.Post, "/api/documents/{id}/delete", R_DELETE_DOC)?
+        b.add(.Post, "/api/documents/{id}/cancel-delete", R_CANCEL_DELETE)?
+        b.add(.Post, "/api/documents/{id}/verify", R_VERIFY_DOC)?
+        b.add(.Get, "/api/documents/{id}/audit.csv", R_AUDIT_CSV)?
+        b.add(.Get, "/api/documents/{id}/signed.pdf", R_SIGNED_PDF)?
+        b.add(.Post, "/api/documents/{id}/signers/{signer_id}/correct", R_CORRECT_SIGNER)?
+        b.add(.Post, "/api/documents/{id}/save-as-template", R_SAVE_AS_TEMPLATE)?
+
+        b.add(.Get, "/api/templates", R_LIST_TEMPLATES)?
+        b.add(.Post, "/api/templates", R_CREATE_TEMPLATE)?
+        b.add(.Get, "/api/templates/{id}", R_GET_TEMPLATE)?
+        b.add(.Delete, "/api/templates/{id}", R_DELETE_TEMPLATE)?
+        b.add(.Post, "/api/templates/{id}/use", R_USE_TEMPLATE)?
+        b.add(.Post, "/api/templates/{id}/bulk-send", R_BULK_SEND)?
+
+        b.add(.Get, "/api/sign/{token}", R_GET_SIGN)?
+        b.add(.Post, "/api/sign/{token}/request-otp", R_REQUEST_OTP)?
+        b.add(.Post, "/api/sign/{token}/verify", R_VERIFY_CODE)?
+        b.add(.Post, "/api/sign/{token}/sign", R_POST_SIGN)?
+        b.add(.Post, "/api/sign/{token}/decline", R_POST_DECLINE)?
+
+        // Milestone 3 — Auth, Team, 2FA, OIDC, Security, SIEM, GDPR, Retention
+        b.add(.Post, "/api/auth/setup", R_AUTH_SETUP)?
+        b.add(.Post, "/api/auth/register", R_AUTH_REGISTER)?
+        b.add(.Post, "/api/auth/login", R_AUTH_LOGIN)?
+        b.add(.Post, "/api/auth/logout", R_AUTH_LOGOUT)?
+        b.add(.Get, "/api/auth/me", R_AUTH_ME)?
+        b.add(.Post, "/api/auth/2fa/setup", R_AUTH_2FA_SETUP)?
+        b.add(.Post, "/api/auth/2fa/confirm", R_AUTH_2FA_CONFIRM)?
+        b.add(.Post, "/api/auth/2fa/disable", R_AUTH_2FA_DISABLE)?
+        b.add(.Get, "/api/auth/oidc/start", R_AUTH_OIDC_START)?
+        b.add(.Get, "/api/auth/oidc/callback", R_AUTH_OIDC_CALLBACK)?
+
+        b.add(.Get, "/api/team/members", R_TEAM_LIST)?
+        b.add(.Post, "/api/team/members", R_TEAM_CREATE)?
+        b.add(.Patch, "/api/team/members/{id}", R_TEAM_UPDATE)?
+        b.add(.Get, "/api/security", R_SEC_GET)?
+        b.add(.Put, "/api/security", R_SEC_PUT)?
+        b.add(.Get, "/api/audit/site", R_SITE_AUDIT)?
+        b.add(.Post, "/api/compliance/retention/run", R_RETENTION_RUN)?
+        b.add(.Get, "/api/compliance/gdpr/export", R_GDPR_EXPORT)?
+        b.add(.Post, "/api/compliance/gdpr/erase", R_GDPR_ERASE)?
+
+        // Milestone 4 — API Keys, Signed Webhooks, OpenAPI, REST API v1
+        b.add(.Get, "/api/keys", R_KEYS_LIST)?
+        b.add(.Post, "/api/keys", R_KEYS_CREATE)?
+        b.add(.Delete, "/api/keys/{id}", R_KEYS_REVOKE)?
+        b.add(.Get, "/api/webhooks", R_WH_LIST)?
+        b.add(.Post, "/api/webhooks", R_WH_CREATE)?
+        b.add(.Patch, "/api/webhooks/{id}", R_WH_UPDATE)?
+        b.add(.Delete, "/api/webhooks/{id}", R_WH_DELETE)?
+        b.add(.Post, "/api/webhooks/{id}/test", R_WH_TEST)?
+        b.add(.Get, "/api/webhooks/deliveries", R_WH_DELIVERIES)?
+        b.add(.Post, "/api/webhooks/deliveries/{id}/retry", R_WH_RETRY)?
+
+        b.add(.Get, "/api/v1/openapi.json", R_V1_OPENAPI)?
+        b.add(.Get, "/api/v1/documents", R_V1_LIST_DOCS)?
+        b.add(.Post, "/api/v1/documents", R_V1_CREATE_DOC)?
+        b.add(.Get, "/api/v1/documents/{id}", R_V1_GET_DOC)?
+        b.add(.Put, "/api/v1/documents/{id}/fields", R_V1_SAVE_FIELDS)?
+        b.add(.Post, "/api/v1/documents/{id}/send", R_V1_SEND_DOC)?
+        b.add(.Post, "/api/v1/documents/{id}/void", R_V1_VOID_DOC)?
+        b.add(.Get, "/api/v1/documents/{id}/signed.pdf", R_V1_SIGNED_PDF)?
+        b.add(.Get, "/api/v1/documents/{id}/audit.csv", R_V1_AUDIT_CSV)?
+        b.add(.Get, "/api/v1/templates", R_V1_LIST_TPL)?
+        b.add(.Post, "/api/v1/templates", R_V1_CREATE_TPL)?
+        b.add(.Post, "/api/v1/templates/{id}/use", R_V1_USE_TPL)?
+        b.add(.Post, "/api/v1/templates/{id}/bulk-send", R_V1_BULK_SEND)?
+        b.add(.Get, "/api/v1/webhooks", R_V1_LIST_WH)?
+        b.add(.Post, "/api/v1/webhooks", R_V1_CREATE_WH)?
+        b.add(.Post, "/api/v1/verify", R_V1_VERIFY)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(resp) {
+            return resp
+        }
+
+        let client = client_meta_of(req, cfg.trust_proxy)
+
+        match req.route_id() {
+            R_UI_HOME | R_UI_NEW | R_UI_DOC | R_UI_PREPARE | R_UI_VERIFY
+            | R_UI_TEMPLATES | R_UI_TEMPLATE_DETAIL | R_UI_SETTINGS | R_UI_OUTBOX
+            | R_UI_DISCLOSURE | R_UI_SETUP | R_UI_LOGIN | R_UI_TEAM | R_UI_DEVELOPERS => {
+                html_response(200, oath.web.index_html())
+                    .with_header("Content-Security-Policy", "frame-ancestors 'self'")
+            }
+
+            R_UI_SIGN => {
+                let sec = load_security_or_default()
+                let origins = sec.embed_allowed_origins.trim()
+                let csp = if origins.is_empty() {
+                    "frame-ancestors 'self'"
+                } else {
+                    "frame-ancestors 'self' $origins"
+                }
+                html_response(200, oath.web.index_html())
+                    .with_header("Content-Security-Policy", csp)
+            }
+
+            R_CERT => {
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.get_document(doc_id)?
+                    let branding = load_branding_or_default()
+                    html_response(200, oath.certificate.render_certificate(detail, branding))
+                } catch { e => err_response(e) }
+            }
+
+            R_LOGO_SVG => svg_response(oath.logo.logo_svg())
+            R_FAVICON_SVG => svg_response(oath.logo.favicon_svg())
+            R_ILLUS_SVG => svg_response(oath.logo.illustration_svg())
+            R_VENDOR_PDF_JS => serve_vendor_js("vendor/pdf.min.js")
+            R_VENDOR_PDF_WORKER => serve_vendor_js("vendor/pdf.worker.min.js")
+
+            R_HEALTH => {
+                api_json(200, oath.model.HealthResponse {
+                    status: "ok",
+                    app: "oath",
+                    engine: "blood",
+                    version: "0.4.0",
+                })
+            }
+
+            R_RUNTIME => {
+                let branding = load_branding_or_default()
+                let sec = load_security_or_default()
+                let ctx = resolve_auth(req)
+                api_json(200, oath.model.RuntimeInfo {
+                    base_url: cfg.base_url.clone(),
+                    trust_proxy: cfg.trust_proxy,
+                    email_provider: oath.mail.Mailer.provider_name(),
+                    branding,
+                    auth_enabled: ctx.auth_enforced,
+                    setup_required: !ctx.auth_enforced,
+                    oidc_enabled: sec.oidc_enabled != 0,
+                    oidc_provider_name: sec.oidc_provider_name,
+                    oidc_disable_password: sec.oidc_disable_password != 0,
+                    part11_mode: sec.part11_mode != 0,
+                    require_2fa: sec.require_2fa != 0,
+                    signup_policy: sec.signup_policy,
+                    current_user: ctx.user,
+                })
+            }
+
+            R_GET_BRANDING => {
+                try {
+                    let b = oath.templates.get_branding()?
+                    api_json(200, b)
+                } catch { e => err_response(e) }
+            }
+
+            R_PUT_BRANDING => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.BrandingConfig>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let updated = oath.templates.update_branding(body)?
+                    oath.auth.record_site_audit(oath.auth.SiteAuditInput {
+                        event_type: "settings.branding_updated",
+                        actor_email: actor_email_of(ctx),
+                        actor_role: "admin",
+                        target_type: "branding",
+                        target_id: "org",
+                        detail: "Updated org branding (${updated.org_name})",
+                        ip: client.ip,
+                    })
+                    api_json(200, updated)
+                } catch { e => err_response(e) }
+            }
+
+            R_LIST_OUTBOX => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                try {
+                    let emails = oath.templates.list_outbox()?
+                    api_json(200, emails)
+                } catch { e => err_response(e) }
+            }
+
+            R_PUBLIC_VERIFY | R_V1_VERIFY => {
+                let body = try { req.json<oath.model.PublicVerifyReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let res = oath.store.public_verify_by_hash(body.sha256)?
+                    api_json(200, res)
+                } catch { e => err_response(e) }
+            }
+
+            R_LIST_DOCS => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let scope = extract_query_param(req, "scope")
+                try {
+                    let docs = oath.store.list_documents_scoped(actor_user_id_of(ctx), scope)?
+                    api_json(200, docs)
+                } catch { e => err_response(e) }
+            }
+
+            R_CREATE_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let raw_body = try { req.json<oath.model.CreateDocumentReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                let uid = actor_user_id_of(ctx)
+                let body = if raw_body.owner_user_id.is_empty() && !uid.is_empty() {
+                    oath.model.CreateDocumentReq { owner_user_id: uid, ..raw_body }
+                } else {
+                    raw_body
+                }
+                try {
+                    let created = oath.store.create_document(body)?
+                    if created.document.status == "pending" {
+                        let branding = load_branding_or_default()
+                        oath.mail.send_invitations(created, branding, cfg.base_url)
+                        oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                            event_type: "sent",
+                            doc_id: created.document.id.clone(),
+                            title: created.document.title.clone(),
+                            status: created.document.status.clone(),
+                            actor: created.document.created_by.clone(),
+                        })
+                    }
+                    api_json(201, created)
+                } catch { e => err_response(e) }
+            }
+
+            R_GET_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.get_document(doc_id)?
+                    let uid = actor_user_id_of(ctx)
+                    if detail.document.status == "draft" && !uid.is_empty() && !detail.document.owner_user_id.is_empty() && detail.document.owner_user_id != uid {
+                        return http.Response.error_json(403, "forbidden", "Drafts are private to their creator")
+                    }
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_SAVE_FIELDS => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                let body = try { req.json<oath.model.UpdateFieldsReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let detail = oath.store.save_fields(doc_id, body.fields)?
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_SEND_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.send_document(doc_id)?
+                    let branding = load_branding_or_default()
+                    oath.mail.send_invitations(detail, branding, cfg.base_url)
+                    oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                        event_type: "sent",
+                        doc_id: detail.document.id.clone(),
+                        title: detail.document.title.clone(),
+                        status: detail.document.status.clone(),
+                        actor: actor_email_of(ctx),
+                    })
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_UPDATE_SETTINGS => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                let body = try { req.json<oath.model.UpdateSettingsReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let detail = oath.store.update_settings(doc_id, body)?
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_REMIND_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let res = oath.store.send_reminder(doc_id)?
+                    let detail = oath.store.get_document(doc_id)?
+                    let branding = load_branding_or_default()
+                    oath.mail.send_invitations(detail, branding, cfg.base_url)
+                    api_json(200, res)
+                } catch { e => err_response(e) }
+            }
+
+            R_COPY_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let copy = oath.store.copy_to_draft(doc_id)?
+                    api_json(201, copy)
+                } catch { e => err_response(e) }
+            }
+
+            R_SAVE_AS_TEMPLATE => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                let body = if req.body_bytes().len() > 0 {
+                    try { req.json<oath.model.SaveAsTemplateReq>()? } catch {
+                        http.Answered { answer } => return answer
+                    }
+                } else {
+                    oath.model.SaveAsTemplateReq {}
+                }
+                try {
+                    let tpl = oath.templates.save_envelope_as_template(doc_id, body)?
+                    api_json(201, tpl)
+                } catch { e => err_response(e) }
+            }
+
+            R_VOID_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.void_document(doc_id, actor_email_of(ctx))?
+                    oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                        event_type: "voided",
+                        doc_id: detail.document.id.clone(),
+                        title: detail.document.title.clone(),
+                        status: detail.document.status.clone(),
+                        actor: actor_email_of(ctx),
+                    })
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_DELETE_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let sec = load_security_or_default()
+                if sec.part11_mode != 0 {
+                    return http.Response.error_json(409, "part11_immutable", "Document deletion is disabled in 21 CFR Part 11 mode")
+                }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.schedule_delete(doc_id)?
+                    api_json(200, detail)
+                } catch {
+                    oath.model.OathError.NotFound { message } => {
+                        if message == "Draft deleted" {
+                            http.Response.no_content()
+                        } else {
+                            http.Response.error_json(404, "not_found", message)
+                        }
+                    }
+                    e => err_response(e)
+                }
+            }
+
+            R_CANCEL_DELETE => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.cancel_delete(doc_id)?
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_VERIFY_DOC => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                let body = if req.body_bytes().len() > 0 {
+                    try { req.json<oath.model.VerifyContentReq>()? } catch {
+                        http.Answered { answer } => return answer
+                    }
+                } else {
+                    oath.model.VerifyContentReq {}
+                }
+                try {
+                    let result = oath.store.verify_document(doc_id, body.content_text, body.content_data_url)?
+                    api_json(200, result)
+                } catch { e => err_response(e) }
+            }
+
+            R_AUDIT_CSV => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                serve_audit_csv(doc_id)
+            }
+
+            R_SIGNED_PDF => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                serve_signed_pdf(doc_id)
+            }
+
+            R_CORRECT_SIGNER => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                let .Some(signer_id) = req.param(1) else {
+                    return http.Response.error_json(400, "bad_request", "Missing signer ID")
+                }
+                let body = try { req.json<oath.model.CorrectSignerReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let detail = oath.store.correct_signer(doc_id, signer_id, body)?
+                    if detail.document.status == "pending" {
+                        let branding = load_branding_or_default()
+                        oath.mail.send_invitations(detail, branding, cfg.base_url)
+                    }
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_LIST_TEMPLATES => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                try {
+                    let list = oath.templates.list_templates()?
+                    api_json(200, list)
+                } catch { e => err_response(e) }
+            }
+
+            R_CREATE_TEMPLATE => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.CreateTemplateReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let tpl = oath.templates.create_template(body)?
+                    api_json(201, tpl)
+                } catch { e => err_response(e) }
+            }
+
+            R_GET_TEMPLATE => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(tid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing template ID")
+                }
+                try {
+                    let tpl = oath.templates.get_template(tid)?
+                    api_json(200, tpl)
+                } catch { e => err_response(e) }
+            }
+
+            R_DELETE_TEMPLATE => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(tid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing template ID")
+                }
+                try {
+                    oath.templates.delete_template(tid)?
+                    http.Response.no_content()
+                } catch { e => err_response(e) }
+            }
+
+            R_USE_TEMPLATE => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(tid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing template ID")
+                }
+                let body = try { req.json<oath.model.UseTemplateReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let doc = oath.templates.use_template(tid, body)?
+                    if doc.document.status == "pending" {
+                        let branding = load_branding_or_default()
+                        oath.mail.send_invitations(doc, branding, cfg.base_url)
+                        oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                            event_type: "sent",
+                            doc_id: doc.document.id.clone(),
+                            title: doc.document.title.clone(),
+                            status: doc.document.status.clone(),
+                            actor: actor_email_of(ctx),
+                        })
+                    }
+                    api_json(201, doc)
+                } catch { e => err_response(e) }
+            }
+
+            R_BULK_SEND => {
+                let ctx = resolve_auth(req)
+                if check_workspace_access(ctx) is .Some(r) { return r }
+                let .Some(tid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing template ID")
+                }
+                let body = try { req.json<oath.model.BulkSendReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let result = oath.templates.bulk_send_csv(tid, body)?
+                    if body.send_now {
+                        let branding = load_branding_or_default()
+                        for i in 0..result.doc_ids.len() {
+                            if (try oath.store.get_document(result.doc_ids[i])).ok() is .Some(d) {
+                                oath.mail.send_invitations(d, branding, cfg.base_url)
+                                oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                                    event_type: "sent",
+                                    doc_id: d.document.id.clone(),
+                                    title: d.document.title.clone(),
+                                    status: d.document.status.clone(),
+                                    actor: actor_email_of(ctx),
+                                })
+                            }
+                        }
+                    }
+                    api_json(201, result)
+                } catch { e => err_response(e) }
+            }
+
+            R_GET_SIGN => {
+                let .Some(token) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing signing token")
+                }
+                try {
+                    let view = oath.store.get_signing_view(token, client)?
+                    let sec = load_security_or_default()
+                    let enriched = oath.model.SigningView {
+                        part11_mode: sec.part11_mode != 0,
+                        ..view
+                    }
+                    oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                        event_type: "viewed",
+                        doc_id: enriched.document.id.clone(),
+                        title: enriched.document.title.clone(),
+                        status: enriched.document.status.clone(),
+                        actor: enriched.signer.email.clone(),
+                    })
+                    api_json(200, enriched)
+                } catch { e => err_response(e) }
+            }
+
+            R_REQUEST_OTP => {
+                let .Some(token) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing signing token")
+                }
+                try {
+                    let res = oath.store.request_otp(token, client)?
+                    let branding = load_branding_or_default()
+                    let org = if branding.org_name.trim().is_empty() { "Oath" } else { branding.org_name.trim() }
+                    oath.mail.Mailer.send(oath.mail.OutgoingEmail {
+                        doc_id: "",
+                        to_email: res.destination.clone(),
+                        to_name: res.destination.clone(),
+                        subject: "[$org] Your one-time verification code: ${res.preview_code}",
+                        body_text: "Your 6-digit verification code is ${res.preview_code}. It expires at ${res.expires_at}.",
+                        from_addr: branding.email_from.clone(),
+                    })
+                    api_json(200, res)
+                } catch { e => err_response(e) }
+            }
+
+            R_VERIFY_CODE => {
+                let .Some(token) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing signing token")
+                }
+                let body = try { req.json<oath.model.VerifyCodeReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let view = oath.store.verify_signer_code(token, body.code, client)?
+                    let sec = load_security_or_default()
+                    api_json(200, oath.model.SigningView { part11_mode: sec.part11_mode != 0, ..view })
+                } catch { e => err_response(e) }
+            }
+
+            R_POST_SIGN => {
+                let .Some(token) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing signing token")
+                }
+                let body = try { req.json<oath.model.SubmitSignatureReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let pre_view = oath.store.get_signing_view(token, client)?
+                    oath.auth.enforce_part11_before_sign(pre_view.signer.email, body, client)?
+                    let view = oath.store.submit_signature(token, body, client)?
+                    oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                        event_type: "signed",
+                        doc_id: view.document.id.clone(),
+                        title: view.document.title.clone(),
+                        status: view.document.status.clone(),
+                        actor: view.signer.email.clone(),
+                    })
+                    if view.document.status == "completed" {
+                        if (try oath.store.get_document(view.document.id)).ok() is .Some(full_doc) {
+                            let branding = load_branding_or_default()
+                            oath.mail.send_completion_copies(full_doc, branding, cfg.base_url)
+                        }
+                        oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                            event_type: "completed",
+                            doc_id: view.document.id.clone(),
+                            title: view.document.title.clone(),
+                            status: "completed",
+                            actor: view.signer.email.clone(),
+                        })
+                    }
+                    let sec = load_security_or_default()
+                    api_json(200, oath.model.SigningView { part11_mode: sec.part11_mode != 0, ..view })
+                } catch { e => err_response(e) }
+            }
+
+            R_POST_DECLINE => {
+                let .Some(token) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing signing token")
+                }
+                let body = if req.body_bytes().len() > 0 {
+                    try { req.json<oath.model.DeclineReq>()? } catch {
+                        http.Answered { answer } => return answer
+                    }
+                } else {
+                    oath.model.DeclineReq {}
+                }
+                try {
+                    let view = oath.store.decline_signature(token, body.reason, client)?
+                    oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                        event_type: "declined",
+                        doc_id: view.document.id.clone(),
+                        title: view.document.title.clone(),
+                        status: "declined",
+                        actor: view.signer.email.clone(),
+                    })
+                    api_json(200, view)
+                } catch { e => err_response(e) }
+            }
+
+            // =================================================================
+            // Milestone 3 — Auth, 2FA, OIDC, Team, Security, SIEM, Compliance
+            // =================================================================
+            R_AUTH_SETUP => {
+                let body = try { req.json<oath.model.SetupAdminReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let res = oath.auth.setup_initial_admin(body, cfg.setup_token, client)?
+                    let cookie = session_cookie_header(res.session_token, cfg.base_url, false)
+                    api_json(201, res).with_header("Set-Cookie", cookie)
+                } catch { e => err_response(e) }
+            }
+
+            R_AUTH_REGISTER => {
+                let body = try { req.json<oath.model.RegisterUserReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let user = oath.auth.register_user(body, false, "", client)?
+                    api_json(201, user)
+                } catch { e => err_response(e) }
+            }
+
+            R_AUTH_LOGIN => {
+                let body = try { req.json<oath.model.LoginReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let res = oath.auth.login_password(body, client)?
+                    if res.totp_required {
+                        api_json(200, res)
+                    } else {
+                        let cookie = session_cookie_header(res.session_token, cfg.base_url, false)
+                        api_json(200, res).with_header("Set-Cookie", cookie)
+                    }
+                } catch { e => err_response(e) }
+            }
+
+            R_AUTH_LOGOUT => {
+                let cookie_tok = extract_cookie(req, "oath_session")
+                oath.auth.logout_session(cookie_tok)
+                if req.bearer() is .Some(b) {
+                    oath.auth.logout_session(b)
+                }
+                let clear = session_cookie_header("", cfg.base_url, true)
+                http.Response.no_content().with_header("Set-Cookie", clear)
+            }
+
+            R_AUTH_ME => {
+                let ctx = resolve_auth(req)
+                if ctx.user is .Some(u) {
+                    api_json(200, u)
+                } else {
+                    http.Response.error_json(401, "unauthorized", "Not signed in")
+                }
+            }
+
+            R_AUTH_2FA_SETUP => {
+                let ctx = resolve_auth(req)
+                let .Some(u) = ctx.user else {
+                    return http.Response.error_json(401, "unauthorized", "Sign in to configure 2FA")
+                }
+                let branding = load_branding_or_default()
+                try {
+                    let res = oath.auth.start_totp_setup(u.id, branding.org_name)?
+                    api_json(200, res)
+                } catch { e => err_response(e) }
+            }
+
+            R_AUTH_2FA_CONFIRM => {
+                let ctx = resolve_auth(req)
+                let .Some(u) = ctx.user else {
+                    return http.Response.error_json(401, "unauthorized", "Sign in to confirm 2FA")
+                }
+                let body = try { req.json<oath.model.TotpConfirmReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let updated = oath.auth.confirm_totp(u.id, body.code, client)?
+                    api_json(200, updated)
+                } catch { e => err_response(e) }
+            }
+
+            R_AUTH_2FA_DISABLE => {
+                let ctx = resolve_auth(req)
+                let .Some(u) = ctx.user else {
+                    return http.Response.error_json(401, "unauthorized", "Sign in required")
+                }
+                try {
+                    let updated = oath.auth.disable_totp(u.id, client)?
+                    api_json(200, updated)
+                } catch { e => err_response(e) }
+            }
+
+            R_AUTH_OIDC_START => {
+                try {
+                    let res = oath.auth.start_oidc_login(cfg.base_url)?
+                    if extract_query_param(req, "redirect") == "1" {
+                        http.Response.empty(302).with_header("Location", res.authorize_url)
+                    } else {
+                        api_json(200, res)
+                    }
+                } catch { e => err_response(e) }
+            }
+
+            R_AUTH_OIDC_CALLBACK => {
+                let code = extract_query_param(req, "code")
+                let state = extract_query_param(req, "state")
+                if code.is_empty() || state.is_empty() {
+                    return http.Response.error_json(400, "bad_request", "Missing OIDC code or state query parameter")
+                }
+                try {
+                    let res = oath.auth.complete_oidc_callback(
+                        oath.auth.OidcCallbackInput { code, state, base_url: cfg.base_url.clone() },
+                        client,
+                    )?
+                    let cookie = session_cookie_header(res.session_token, cfg.base_url, false)
+                    http.Response.empty(302)
+                        .with_header("Set-Cookie", cookie)
+                        .with_header("Location", "/")
+                } catch { e => err_response(e) }
+            }
+
+            R_TEAM_LIST => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                try {
+                    let members = oath.auth.list_members()?
+                    api_json(200, members)
+                } catch { e => err_response(e) }
+            }
+
+            R_TEAM_CREATE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.RegisterUserReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let member = oath.auth.register_user(body, true, actor_email_of(ctx), client)?
+                    api_json(201, member)
+                } catch { e => err_response(e) }
+            }
+
+            R_TEAM_UPDATE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let .Some(uid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing member ID")
+                }
+                let body = try { req.json<oath.model.UpdateMemberReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let updated = oath.auth.update_member(uid, body, actor_email_of(ctx), client)?
+                    api_json(200, updated)
+                } catch { e => err_response(e) }
+            }
+
+            R_SEC_GET => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                try {
+                    let sec = oath.auth.get_security_settings()?
+                    api_json(200, sec)
+                } catch { e => err_response(e) }
+            }
+
+            R_SEC_PUT => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.SecuritySettings>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let updated = oath.auth.update_security_settings(body)?
+                    oath.auth.record_site_audit(oath.auth.SiteAuditInput {
+                        event_type: "security.settings_updated",
+                        actor_email: actor_email_of(ctx),
+                        actor_role: "admin",
+                        target_type: "security",
+                        target_id: "org",
+                        detail: "Updated security policy (signup=${updated.signup_policy}, 2fa=${updated.require_2fa}, part11=${updated.part11_mode}, oidc=${updated.oidc_enabled})",
+                        ip: client.ip,
+                    })
+                    api_json(200, updated)
+                } catch { e => err_response(e) }
+            }
+
+            R_SITE_AUDIT => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                try {
+                    let logs = oath.auth.list_site_audit(200)?
+                    api_json(200, logs)
+                } catch { e => err_response(e) }
+            }
+
+            R_RETENTION_RUN => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                try {
+                    let res = oath.auth.run_retention_sweep(actor_email_of(ctx), client)?
+                    api_json(200, res)
+                } catch { e => err_response(e) }
+            }
+
+            R_GDPR_EXPORT => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let email = extract_query_param(req, "email")
+                try {
+                    let bundle = oath.auth.gdpr_export_signer(email, actor_email_of(ctx), client)?
+                    api_json(200, bundle)
+                } catch { e => err_response(e) }
+            }
+
+            R_GDPR_ERASE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.GdprEraseReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let res = oath.auth.gdpr_erase_signer(body, actor_email_of(ctx), client)?
+                    api_json(200, res)
+                } catch { e => err_response(e) }
+            }
+
+            // =================================================================
+            // Milestone 4 — API Keys, Signed Webhooks, OpenAPI, REST API v1
+            // =================================================================
+            R_KEYS_LIST => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                try {
+                    let keys = oath.dev.list_api_keys()?
+                    api_json(200, keys)
+                } catch { e => err_response(e) }
+            }
+
+            R_KEYS_CREATE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.CreateApiKeyReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let created = oath.dev.create_api_key(body, actor_email_of(ctx))?
+                    oath.auth.record_site_audit(oath.auth.SiteAuditInput {
+                        event_type: "apikey.created",
+                        actor_email: actor_email_of(ctx),
+                        actor_role: "admin",
+                        target_type: "api_key",
+                        target_id: created.key.id.clone(),
+                        detail: "Created API key '${created.key.name}' (${created.key.key_prefix}...)",
+                        ip: client.ip,
+                    })
+                    api_json(201, created)
+                } catch { e => err_response(e) }
+            }
+
+            R_KEYS_REVOKE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let .Some(kid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing API key ID")
+                }
+                try {
+                    let revoked = oath.dev.revoke_api_key(kid)?
+                    oath.auth.record_site_audit(oath.auth.SiteAuditInput {
+                        event_type: "apikey.revoked",
+                        actor_email: actor_email_of(ctx),
+                        actor_role: "admin",
+                        target_type: "api_key",
+                        target_id: kid,
+                        detail: "Revoked API key '${revoked.name}'",
+                        ip: client.ip,
+                    })
+                    api_json(200, revoked)
+                } catch { e => err_response(e) }
+            }
+
+            R_WH_LIST => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                try {
+                    let list = oath.dev.list_webhooks()?
+                    api_json(200, list)
+                } catch { e => err_response(e) }
+            }
+
+            R_WH_CREATE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.CreateWebhookReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let wh = oath.dev.create_webhook(body)?
+                    oath.auth.record_site_audit(oath.auth.SiteAuditInput {
+                        event_type: "webhook.created",
+                        actor_email: actor_email_of(ctx),
+                        actor_role: "admin",
+                        target_type: "webhook",
+                        target_id: wh.id.clone(),
+                        detail: "Subscribed ${wh.url} to [${wh.events_csv}]",
+                        ip: client.ip,
+                    })
+                    api_json(201, wh)
+                } catch { e => err_response(e) }
+            }
+
+            R_WH_UPDATE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let .Some(wid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing webhook ID")
+                }
+                let body = try { req.json<oath.model.UpdateWebhookReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let wh = oath.dev.update_webhook(wid, body)?
+                    api_json(200, wh)
+                } catch { e => err_response(e) }
+            }
+
+            R_WH_DELETE => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let .Some(wid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing webhook ID")
+                }
+                try {
+                    oath.dev.delete_webhook(wid)?
+                    http.Response.no_content()
+                } catch { e => err_response(e) }
+            }
+
+            R_WH_TEST => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let .Some(wid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing webhook ID")
+                }
+                try {
+                    let deliv = oath.dev.send_test_webhook(wid)?
+                    api_json(200, deliv)
+                } catch { e => err_response(e) }
+            }
+
+            R_WH_DELIVERIES => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                try {
+                    let list = oath.dev.list_deliveries(100)?
+                    api_json(200, list)
+                } catch { e => err_response(e) }
+            }
+
+            R_WH_RETRY => {
+                let ctx = resolve_auth(req)
+                if check_admin_access(ctx) is .Some(r) { return r }
+                let .Some(did) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing delivery ID")
+                }
+                try {
+                    let deliv = oath.dev.retry_delivery(did)?
+                    api_json(200, deliv)
+                } catch { e => err_response(e) }
+            }
+
+            // =================================================================
+            // REST API v1 (/api/v1/*)
+            // =================================================================
+            R_V1_OPENAPI => {
+                http.Response.text(200, oath.dev.openapi_spec_json(cfg.base_url))
+                    .with_content_type("application/json; charset=utf-8")
+                    .with_header("Cache-Control", "no-store")
+            }
+
+            R_V1_LIST_DOCS => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                try {
+                    let docs = oath.store.list_documents()?
+                    api_json(200, docs)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_CREATE_DOC => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.CreateDocumentReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let created = oath.store.create_document(body)?
+                    if created.document.status == "pending" {
+                        let branding = load_branding_or_default()
+                        oath.mail.send_invitations(created, branding, cfg.base_url)
+                        oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                            event_type: "sent",
+                            doc_id: created.document.id.clone(),
+                            title: created.document.title.clone(),
+                            status: created.document.status.clone(),
+                            actor: actor_email_of(ctx),
+                        })
+                    }
+                    api_json(201, created)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_GET_DOC => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.get_document(doc_id)?
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_SAVE_FIELDS => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                let body = try { req.json<oath.model.UpdateFieldsReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let detail = oath.store.save_fields(doc_id, body.fields)?
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_SEND_DOC => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.send_document(doc_id)?
+                    let branding = load_branding_or_default()
+                    oath.mail.send_invitations(detail, branding, cfg.base_url)
+                    oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                        event_type: "sent",
+                        doc_id: detail.document.id.clone(),
+                        title: detail.document.title.clone(),
+                        status: detail.document.status.clone(),
+                        actor: actor_email_of(ctx),
+                    })
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_VOID_DOC => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                try {
+                    let detail = oath.store.void_document(doc_id, actor_email_of(ctx))?
+                    oath.dev.dispatch_event(oath.dev.WebhookDispatchInput {
+                        event_type: "voided",
+                        doc_id: detail.document.id.clone(),
+                        title: detail.document.title.clone(),
+                        status: detail.document.status.clone(),
+                        actor: actor_email_of(ctx),
+                    })
+                    api_json(200, detail)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_SIGNED_PDF => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                serve_signed_pdf(doc_id)
+            }
+
+            R_V1_AUDIT_CSV => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(doc_id) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing document ID")
+                }
+                serve_audit_csv(doc_id)
+            }
+
+            R_V1_LIST_TPL => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                try {
+                    let list = oath.templates.list_templates()?
+                    api_json(200, list)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_CREATE_TPL => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.CreateTemplateReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let tpl = oath.templates.create_template(body)?
+                    api_json(201, tpl)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_USE_TPL => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(tid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing template ID")
+                }
+                let body = try { req.json<oath.model.UseTemplateReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let doc = oath.templates.use_template(tid, body)?
+                    api_json(201, doc)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_BULK_SEND => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let .Some(tid) = req.param(0) else {
+                    return http.Response.error_json(400, "bad_request", "Missing template ID")
+                }
+                let body = try { req.json<oath.model.BulkSendReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let res = oath.templates.bulk_send_csv(tid, body)?
+                    api_json(200, res)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_LIST_WH => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                try {
+                    let list = oath.dev.list_webhooks()?
+                    api_json(200, list)
+                } catch { e => err_response(e) }
+            }
+
+            R_V1_CREATE_WH => {
+                let ctx = resolve_auth(req)
+                if check_v1_api_access(ctx) is .Some(r) { return r }
+                let body = try { req.json<oath.model.CreateWebhookReq>()? } catch {
+                    http.Answered { answer } => return answer
+                }
+                try {
+                    let wh = oath.dev.create_webhook(body)?
+                    api_json(201, wh)
+                } catch { e => err_response(e) }
+            }
+
+            _ => http.Response.status_json(404)
+        }
+    }
+}

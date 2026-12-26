@@ -1,0 +1,243 @@
+namespace oath
+
+priv struct CliConfig {
+    command: str
+    sub_arg: str
+    host: str
+    port: u16
+    db_path: str
+    base_url: str
+    trust_proxy: bool
+    resend_api_key: str
+    setup_token: str
+    show_help: bool
+}
+
+priv fn parse_args(args: [str]) -> CliConfig needs { std.sys.Env } {
+    let port: u16 = 8080
+    if std.sys.Env.var("PORT") is .Some(raw) {
+        if (try std.num.parse_u64(raw.trim())).ok() is .Some(n) && n > 0 && n <= 65535 {
+            port = n.to_u16()
+        }
+    }
+    let host = std.sys.Env.var("OATH_HOST") ?? (std.sys.Env.var("HOST") ?? "127.0.0.1")
+    let db_path = std.sys.Env.var("OATH_DB") ?? "oath.db"
+    let base_url = std.sys.Env.var("OATH_BASE_URL") ?? ""
+    let trust_proxy = (std.sys.Env.var("OATH_TRUST_PROXY") ?? "") == "1"
+    let resend_api_key = std.sys.Env.var("RESEND_API_KEY") ?? ""
+    let setup_token = std.sys.Env.var("SETUP_TOKEN") ?? (std.sys.Env.var("OATH_SETUP_TOKEN") ?? "")
+
+    let command = "serve"
+    let sub_arg = ""
+    let show_help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            show_help = true
+            i += 1
+        } else if (a == "backup" || a == "restore") && i == 0 {
+            command = a.clone()
+            if i + 1 < args.len() {
+                sub_arg = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i += 2
+        } else if (a == "-p" || a == "--port") && i + 1 < args.len() {
+            if (try std.num.parse_u64(args[i + 1].trim())).ok() is .Some(n) && n > 0 && n <= 65535 {
+                port = n.to_u16()
+            }
+            i += 2
+        } else if a == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--base-url" && i + 1 < args.len() {
+            base_url = args[i + 1].clone()
+            i += 2
+        } else if a == "--trust-proxy" {
+            trust_proxy = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    if base_url.trim().is_empty() {
+        let display_host = if host == "0.0.0.0" { "127.0.0.1" } else { host.clone() }
+        base_url = "http://$display_host:$port"
+    }
+
+    CliConfig { command, sub_arg, host, port, db_path, base_url, trust_proxy, resend_api_key, setup_token, show_help }
+}
+
+priv fn run_backup(src_db: str, dest_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if dest_path.trim().is_empty() {
+        std.sys.Stdio.eprintln("oath backup: specify a destination path (e.g. oath backup ./backup.db --db oath.db)")
+        return 1
+    }
+    try {
+        let bytes = std.sys.Fs.read(src_db)?
+        std.sys.Fs.write(dest_path, bytes)?
+        std.sys.Stdio.write_out("Backed up $src_db -> $dest_path\n")?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("oath backup failed ($path)")
+            1
+        }
+    }
+}
+
+priv fn run_restore(src_backup: str, dest_db: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if src_backup.trim().is_empty() {
+        std.sys.Stdio.eprintln("oath restore: specify a backup file path (e.g. oath restore ./backup.db --db oath.db)")
+        return 1
+    }
+    try {
+        let bytes = std.sys.Fs.read(src_backup)?
+        std.sys.Fs.write(dest_db, bytes)?
+        std.sys.Stdio.write_out("Restored $src_backup -> $dest_db\n")?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("oath restore failed ($path)")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cfg = parse_args(std.os.args())
+        if cfg.show_help {
+            let usage = """
+                Oath — Self-hosted document signature platform (Blood native)
+
+                Usage:
+                  oath [--host ADDR] [--port PORT] [--db PATH] [--base-url URL] [--trust-proxy]
+                  oath backup <dest.db> [--db PATH]
+                  oath restore <src.db> [--db PATH]
+
+                Options:
+                  --host ADDR       Bind address: 127.0.0.1 or 0.0.0.0 (default: 127.0.0.1 or $$OATH_HOST)
+                  -p, --port PORT   Port to listen on (default: 8080 or $$PORT)
+                  --db PATH         SQLite database file path (default: oath.db or $$OATH_DB)
+                  --base-url URL    External URL for signing links (default: http://host:port or $$OATH_BASE_URL)
+                  --trust-proxy     Trust X-Forwarded-For header behind a reverse proxy (or $$OATH_TRUST_PROXY=1)
+                  -h, --help        Show this help
+
+                Environment:
+                  RESEND_API_KEY    Optional Resend API key for real email delivery (defaults to local SQLite outbox)
+                """
+            try {
+                std.sys.Stdio.write_out(usage)?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("oath: stdout write error ($path)")
+                    return 1
+                }
+            }
+            return 0
+        }
+
+        if cfg.command == "backup" {
+            return run_backup(cfg.db_path, cfg.sub_arg)
+        }
+        if cfg.command == "restore" {
+            return run_restore(cfg.sub_arg, cfg.db_path)
+        }
+
+        let bind_addr: u32 = if cfg.host == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
+        let srv_cfg = oath.server.ServerConfig {
+            base_url: cfg.base_url.clone(),
+            trust_proxy: cfg.trust_proxy,
+            setup_token: cfg.setup_token.clone(),
+        }
+        let opts = http.ServeOptions {
+            addr: bind_addr,
+            config: http.Config { max_body: 8_388_608 },
+        }
+
+        try {
+            provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions {}) } {
+                try {
+                    oath.store.init_schema()?
+                    oath.templates.init_schema()?
+                    oath.auth.init_schema()?
+                    oath.dev.init_schema()?
+                } catch { e => {
+                    std.sys.Stdio.eprintln("oath: failed to initialize schema: $e")
+                    return 1
+                } }
+
+                let mail_mode = if cfg.resend_api_key.is_empty() { "outbox" } else { "resend" }
+                try {
+                    std.sys.Stdio.write_out("Oath listening on http://${cfg.host}:${cfg.port} (base: ${cfg.base_url}, db: ${cfg.db_path}, mail: $mail_mode)\n")?
+                } catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("oath: stdout write error ($path)")
+                        return 1
+                    }
+                }
+
+                if cfg.resend_api_key.is_empty() {
+                    provide {
+                        http.DnsLookup,
+                        http.ClientFetch(http.ClientFetchConfig.default()),
+                        oath.mail.Mailer.Outbox,
+                        oath.dev.WebhookSender.Live,
+                        oath.auth.SiemSink.Stdout,
+                        oath.auth.OidcClient.Live,
+                        oath.server.OathApp(srv_cfg),
+                    } {
+                        try {
+                            http.serve_with(cfg.port, opts) { _ => http.TickAction.Continue }?
+                        } catch {
+                            std.sys.IoError { path, .. } => {
+                                std.sys.Stdio.eprintln("oath: server I/O error ($path)")
+                                return 1
+                            }
+                            _ => {
+                                std.sys.Stdio.eprintln("oath: HTTP route conflict")
+                                return 1
+                            }
+                        }
+                    }
+                } else {
+                    let from_addr = (try oath.templates.get_branding()).ok()
+                        .map { move b => b.email_from } ?? "Oath <onboarding@resend.dev>"
+                    provide {
+                        http.DnsLookup,
+                        http.ClientFetch(http.ClientFetchConfig.default()),
+                        oath.mail.Mailer.Resend(cfg.resend_api_key, from_addr),
+                        oath.dev.WebhookSender.Live,
+                        oath.auth.SiemSink.Stdout,
+                        oath.auth.OidcClient.Live,
+                        oath.server.OathApp(srv_cfg),
+                    } {
+                        try {
+                            http.serve_with(cfg.port, opts) { _ => http.TickAction.Continue }?
+                        } catch {
+                            std.sys.IoError { path, .. } => {
+                                std.sys.Stdio.eprintln("oath: server I/O error ($path)")
+                                return 1
+                            }
+                            _ => {
+                                std.sys.Stdio.eprintln("oath: HTTP route conflict")
+                                return 1
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        } catch { e => {
+            std.sys.Stdio.eprintln("oath: failed to open SQLite database at ${cfg.db_path}: $e")
+            1
+        } }
+    }
+}

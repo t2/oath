@@ -1,0 +1,56 @@
+services:
+  oath:
+    build: .
+    ports:
+      - "${OATH_BIND_PORT:-127.0.0.1:8080}:8080"
+    environment:
+      OATH_HOST: "0.0.0.0"
+      PORT: "8080"
+      OATH_DB: "/data/oath.db"
+      OATH_BASE_URL: "${OATH_BASE_URL:-http://localhost:8080}"
+      OATH_TRUST_PROXY: "${OATH_TRUST_PROXY:-0}"
+      SETUP_TOKEN: "${SETUP_TOKEN:-}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+    volumes:
+      - oath_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # Automatic Let's Encrypt HTTPS on a VPS:
+  #   docker compose --profile tls up -d --build
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      OATH_DOMAIN: "${OATH_DOMAIN:-localhost}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      oath:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Zero-open-port exposure via Cloudflare Tunnel:
+  #   docker compose --profile tunnel up -d --build
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      oath:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  oath_data:
+  caddy_data:
+  caddy_config:

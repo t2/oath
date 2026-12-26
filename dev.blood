@@ -1,0 +1,585 @@
+namespace oath.dev
+
+priv fn map_sql_err(err: sql.Error) -> oath.model.OathError {
+    match err {
+        .NotFound => .NotFound { message: "Record not found" }
+        .UniqueViolation => .Conflict { message: "Duplicate record conflict" }
+        _ => .Internal { message: "Database operation failed" }
+    }
+}
+
+priv fn now_ts() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.sys.Clock.wall()
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(now_ts())
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ns = now_ts().ns
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+}
+
+priv fn add_seconds_rfc3339(secs: i64) -> str needs { std.sys.Clock } {
+    let base = now_ts()
+    let target = (try std.time.add(base, std.time.seconds(secs))).ok() ?? base
+    std.time.format_rfc3339(target)
+}
+
+/// Pluggable webhook delivery transport: Live HTTP POST (with HMAC-SHA256) or RecordOnly for deterministic tests.
+pub service WebhookSender {
+    fn deliver(url: str, sig_header: str, payload_json: str) -> (i64, str, str);
+}
+
+/// Production live HTTP webhook sender using Blood's native TLS-capable HTTP client.
+pub layer WebhookSender.Live: WebhookSender needs { http.Client } {
+    fn deliver(url: str, sig_header: str, payload_json: str) -> (i64, str, str) {
+        let req_opt = (try {
+            http.ClientRequest.post(url)
+                .with_header("X-Oath-Signature", sig_header)?
+                .with_header("User-Agent", "Oath-Webhooks/0.4")?
+                .with_json_body(payload_json)
+        }).ok()
+        let .Some(req) = req_opt else {
+            return (0, "failed", "Invalid webhook URL or signature header")
+        }
+        try {
+            let resp = http.Client.execute(req)?
+            let code = resp.status.to_i64()
+            let body = (try resp.text()).ok() ?? ""
+            let preview = if body.len() > 240 { body[0..body.floor_char_boundary(240)].clone() } else { body }
+            if resp.is_ok() {
+                (code, "delivered", preview)
+            } else {
+                (code, "failed", "HTTP $code: $preview")
+            }
+        } catch { e => (0, "failed", e.describe()) }
+    }
+}
+
+/// Test/offline webhook sender: records signed payloads in SQLite without making outbound network calls.
+pub layer WebhookSender.RecordOnly: WebhookSender {
+    fn deliver(_url: str, _sig_header: str, _payload_json: str) -> (i64, str, str) {
+        (200, "delivered", "recorded-locally")
+    }
+}
+
+/// Initializes Milestone 4 tables: api_keys, webhooks, webhook_deliveries.
+pub fn init_schema() needs { sql.Db } fails { oath.model.OathError } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS api_keys (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            key_prefix TEXT NOT NULL,
+            key_hash TEXT NOT NULL UNIQUE,
+            scopes TEXT NOT NULL DEFAULT 'documents:write,templates:write,webhooks:write',
+            created_by TEXT NOT NULL DEFAULT 'Admin',
+            created_at TEXT NOT NULL,
+            last_used_at TEXT NOT NULL DEFAULT '',
+            revoked_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+
+        CREATE TABLE IF NOT EXISTS webhooks (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            secret TEXT NOT NULL,
+            events_csv TEXT NOT NULL DEFAULT 'sent,viewed,signed,completed,declined,voided,expired',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS webhook_deliveries (
+            id TEXT PRIMARY KEY,
+            webhook_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            doc_id TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL,
+            signature_header TEXT NOT NULL,
+            status_code INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            response_body TEXT NOT NULL DEFAULT '',
+            attempt_count INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            next_retry_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (webhook_id) REFERENCES webhooks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_wh_deliv_created ON webhook_deliveries(created_at DESC);
+        """
+    try { sql.exec_script(ddl)? } catch { e => fail map_sql_err(e) }
+}
+
+priv fn to_public_key(k: oath.model.ApiKeyRow) -> oath.model.ApiKeyPublic {
+    oath.model.ApiKeyPublic {
+        id: k.id.clone(),
+        name: k.name.clone(),
+        key_prefix: k.key_prefix.clone(),
+        scopes: k.scopes.clone(),
+        created_by: k.created_by.clone(),
+        created_at: k.created_at.clone(),
+        last_used_at: k.last_used_at.clone(),
+        revoked_at: k.revoked_at.clone(),
+        active: k.revoked_at.is_empty(),
+    }
+}
+
+/// Creates a new hashed API key (`oath_sk_...`); the raw key is returned once and never stored in plaintext.
+pub fn create_api_key(
+    req: oath.model.CreateApiKeyReq,
+    created_by: str,
+) -> oath.model.CreateApiKeyRes needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let name = req.name.trim()
+    if name.is_empty() {
+        fail .BadRequest { message: "API key name is required" }
+    }
+    let id_rand = try { oath.crypto.random_token(6)? } catch { _ => fail .Internal { message: "RNG failure" } }
+    let secret_hex = try { oath.crypto.random_token(24)? } catch { _ => fail .Internal { message: "RNG failure" } }
+    let raw_key = "oath_sk_$secret_hex"
+    let prefix = "oath_sk_${secret_hex[0..8]}"
+    let key_hash = oath.crypto.hash_api_key(raw_key)
+    let scopes = if req.scopes.trim().is_empty() { "documents:write,templates:write,webhooks:write" } else { req.scopes.trim() }
+    let owner = if created_by.trim().is_empty() { "Admin" } else { created_by.trim() }
+    let now = now_rfc3339()
+    let kid = "key_$id_rand"
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO api_keys(id, name, key_prefix, key_hash, scopes, created_by, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [sql.text(kid), sql.text(name), sql.text(prefix), sql.text(key_hash), sql.text(scopes), sql.text(owner), sql.text(now)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let pub_key = oath.model.ApiKeyPublic {
+        id: kid,
+        name,
+        key_prefix: prefix,
+        scopes,
+        created_by: owner,
+        created_at: now,
+        last_used_at: "",
+        revoked_at: "",
+        active: true,
+    }
+    oath.model.CreateApiKeyRes { key: pub_key, raw_key }
+}
+
+/// Lists all API keys (prefixes & metadata only, never hashes or raw secrets).
+pub fn list_api_keys() -> Vec<oath.model.ApiKeyPublic> needs { sql.Db } fails { oath.model.OathError } {
+    let rows = try {
+        sql.query_as<oath.model.ApiKeyRow>(
+            "SELECT id, name, key_prefix, key_hash, scopes, created_by, created_at, last_used_at, revoked_at FROM api_keys ORDER BY created_at DESC",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let out: Vec<oath.model.ApiKeyPublic> = []
+    for i in 0..rows.len() {
+        out.push(to_public_key(rows[i]))
+    }
+    out
+}
+
+/// Revokes an API key immediately so future Bearer requests are rejected.
+pub fn revoke_api_key(key_id: str) -> oath.model.ApiKeyPublic needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let now = now_rfc3339()
+    let updated = try {
+        sql.exec("UPDATE api_keys SET revoked_at = ? WHERE id = ?", [sql.text(now), sql.text(key_id)])?
+    } catch { e => fail map_sql_err(e) }
+    if updated == 0 {
+        fail .NotFound { message: "API key not found" }
+    }
+    let opt = try {
+        sql.query_opt<oath.model.ApiKeyRow>(
+            "SELECT id, name, key_prefix, key_hash, scopes, created_by, created_at, last_used_at, revoked_at FROM api_keys WHERE id = ?",
+            [sql.text(key_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(row) = opt else { fail .NotFound { message: "API key not found" } }
+    to_public_key(row)
+}
+
+/// Authenticates an `oath_sk_...` Bearer token and records `last_used_at`.
+pub fn authenticate_api_key(raw_key: str) -> Option<oath.model.ApiKeyPublic> needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let clean = raw_key.trim()
+    if !clean.starts_with("oath_sk_") { return .None }
+    let key_hash = oath.crypto.hash_api_key(clean)
+    let opt = try {
+        sql.query_opt<oath.model.ApiKeyRow>(
+            "SELECT id, name, key_prefix, key_hash, scopes, created_by, created_at, last_used_at, revoked_at FROM api_keys WHERE key_hash = ?",
+            [sql.text(key_hash)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(row) = opt else { return .None }
+    if !row.revoked_at.is_empty() { return .None }
+    let now = now_rfc3339()
+    let _ = (try sql.exec("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [sql.text(now), sql.text(row.id)])).ok()
+    .Some(to_public_key(row))
+}
+
+/// Registers a webhook endpoint with an auto-generated (or custom) HMAC-SHA256 signing secret.
+pub fn create_webhook(req: oath.model.CreateWebhookReq) -> oath.model.WebhookRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let url = req.url.trim()
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        fail .BadRequest { message: "Webhook URL must start with http:// or https://" }
+    }
+    let id_rand = try { oath.crypto.random_token(6)? } catch { _ => fail .Internal { message: "RNG failure" } }
+    let secret = if req.secret.trim().is_empty() {
+        let s = try { oath.crypto.random_token(20)? } catch { _ => fail .Internal { message: "RNG failure" } }
+        "whsec_$s"
+    } else {
+        req.secret.trim()
+    }
+    let events = if req.events_csv.trim().is_empty() {
+        "sent,viewed,signed,completed,declined,voided,expired"
+    } else {
+        req.events_csv.trim()
+    }
+    let now = now_rfc3339()
+    let wid = "wh_$id_rand"
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO webhooks(id, url, secret, events_csv, active, created_at, updated_at) VALUES(?, ?, ?, ?, 1, ?, ?)",
+            [sql.text(wid), sql.text(url), sql.text(secret), sql.text(events), sql.text(now), sql.text(now)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    oath.model.WebhookRow {
+        id: wid,
+        url,
+        secret,
+        events_csv: events,
+        active: 1,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+/// Lists all configured webhook subscriptions.
+pub fn list_webhooks() -> Vec<oath.model.WebhookRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_as<oath.model.WebhookRow>(
+            "SELECT id, url, secret, events_csv, active, created_at, updated_at FROM webhooks ORDER BY created_at DESC",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+/// Updates a webhook's URL, event subscriptions, or active flag.
+pub fn update_webhook(
+    wid: str,
+    req: oath.model.UpdateWebhookReq,
+) -> oath.model.WebhookRow needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let opt = try {
+        sql.query_opt<oath.model.WebhookRow>(
+            "SELECT id, url, secret, events_csv, active, created_at, updated_at FROM webhooks WHERE id = ?",
+            [sql.text(wid)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(cur) = opt else { fail .NotFound { message: "Webhook not found" } }
+    let url = if req.url.trim().is_empty() { cur.url.clone() } else { req.url.trim() }
+    let events = if req.events_csv.trim().is_empty() { cur.events_csv.clone() } else { req.events_csv.trim() }
+    let active: i64 = if req.active < 0 { cur.active } else if req.active == 0 { 0 } else { 1 }
+    let now = now_rfc3339()
+
+    let _ = try {
+        sql.exec(
+            "UPDATE webhooks SET url = ?, events_csv = ?, active = ?, updated_at = ? WHERE id = ?",
+            [sql.text(url), sql.text(events), sql.int(active), sql.text(now), sql.text(wid)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    oath.model.WebhookRow {
+        id: cur.id,
+        url,
+        secret: cur.secret,
+        events_csv: events,
+        active,
+        created_at: cur.created_at,
+        updated_at: now,
+    }
+}
+
+/// Deletes a webhook subscription and its delivery history.
+pub fn delete_webhook(wid: str) needs { sql.Db } fails { oath.model.OathError } {
+    let deleted = try {
+        sql.exec("DELETE FROM webhooks WHERE id = ?", [sql.text(wid)])?
+    } catch { e => fail map_sql_err(e) }
+    if deleted == 0 {
+        fail .NotFound { message: "Webhook not found" }
+    }
+}
+
+priv fn subscribes_to(events_csv: str, event_type: str) -> bool {
+    let parts = events_csv.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p == "*" || p == event_type {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes `X-Oath-Signature: t=<unix>,v1=<hmac_sha256_hex>` for a webhook payload.
+pub fn sign_webhook_payload(secret: str, timestamp_unix: i64, payload_json: str) -> str {
+    let signed_input = "$timestamp_unix.$payload_json"
+    let mac = oath.crypto.hmac_sha256_hex(secret, signed_input)
+    "t=$timestamp_unix,v1=$mac"
+}
+
+@derive(std.Json)
+priv struct WebhookEventBody {
+    event: str
+    doc_id: str
+    title: str
+    status: str
+    actor: str
+    timestamp: str
+}
+
+pub struct WebhookDispatchInput {
+    pub event_type: str
+    pub doc_id: str
+    pub title: str
+    pub status: str
+    pub actor: str
+}
+
+/// Delivers signed webhook notifications to all active endpoints subscribed to `input.event_type`.
+pub fn dispatch_event(
+    input: WebhookDispatchInput,
+) needs { sql.Db, std.sys.Clock, std.sys.Random, WebhookSender } {
+    let hooks = (try list_webhooks()).ok() ?? []
+    let now = now_rfc3339()
+    let ts_unix = now_unix_secs()
+    let payload_json = std.json.encode(WebhookEventBody {
+        event: input.event_type.clone(),
+        doc_id: input.doc_id.clone(),
+        title: input.title.clone(),
+        status: input.status.clone(),
+        actor: input.actor.clone(),
+        timestamp: now.clone(),
+    })
+
+    for i in 0..hooks.len() {
+        let wh = hooks[i]
+        if wh.active == 0 || !subscribes_to(wh.events_csv, input.event_type) {
+            continue
+        }
+        let sig = sign_webhook_payload(wh.secret, ts_unix, payload_json)
+        let (code, status, resp_body) = WebhookSender.deliver(wh.url, sig, payload_json)
+        let did_rand = (try oath.crypto.random_token(6)).ok() ?? "000000"
+        let did = "whd_$did_rand"
+        let next_retry = if status == "failed" { add_seconds_rfc3339(300) } else { "" }
+        let _ = (try sql.exec(
+            "INSERT INTO webhook_deliveries(id, webhook_id, event_type, doc_id, payload_json, signature_header, status_code, status, response_body, attempt_count, created_at, next_retry_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+            [
+                sql.text(did),
+                sql.text(wh.id),
+                sql.text(input.event_type),
+                sql.text(input.doc_id),
+                sql.text(payload_json),
+                sql.text(sig),
+                sql.int(code),
+                sql.text(status),
+                sql.text(resp_body),
+                sql.text(now),
+                sql.text(next_retry),
+            ],
+        )).ok()
+    }
+}
+
+/// Sends a signed test event (`webhook.test`) to a specific webhook endpoint and returns the recorded delivery.
+pub fn send_test_webhook(
+    wid: str,
+) -> oath.model.WebhookDeliveryRow needs { sql.Db, std.sys.Clock, std.sys.Random, WebhookSender } fails { oath.model.OathError } {
+    let opt = try {
+        sql.query_opt<oath.model.WebhookRow>(
+            "SELECT id, url, secret, events_csv, active, created_at, updated_at FROM webhooks WHERE id = ?",
+            [sql.text(wid)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(wh) = opt else { fail .NotFound { message: "Webhook not found" } }
+
+    let now = now_rfc3339()
+    let ts_unix = now_unix_secs()
+    let payload_json = std.json.encode(WebhookEventBody {
+        event: "webhook.test",
+        doc_id: "oath_test",
+        title: "Oath Webhook Connectivity Test",
+        status: "completed",
+        actor: "Oath System",
+        timestamp: now.clone(),
+    })
+    let sig = sign_webhook_payload(wh.secret, ts_unix, payload_json)
+    let (code, status, resp_body) = WebhookSender.deliver(wh.url, sig, payload_json)
+    let did_rand = try { oath.crypto.random_token(6)? } catch { _ => fail .Internal { message: "RNG failure" } }
+    let did = "whd_$did_rand"
+    let next_retry = if status == "failed" { add_seconds_rfc3339(300) } else { "" }
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO webhook_deliveries(id, webhook_id, event_type, doc_id, payload_json, signature_header, status_code, status, response_body, attempt_count, created_at, next_retry_at) VALUES(?, ?, 'webhook.test', 'oath_test', ?, ?, ?, ?, ?, 1, ?, ?)",
+            [
+                sql.text(did),
+                sql.text(wh.id),
+                sql.text(payload_json),
+                sql.text(sig),
+                sql.int(code),
+                sql.text(status),
+                sql.text(resp_body),
+                sql.text(now),
+                sql.text(next_retry),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    oath.model.WebhookDeliveryRow {
+        id: did,
+        webhook_id: wh.id,
+        event_type: "webhook.test",
+        doc_id: "oath_test",
+        payload_json,
+        signature_header: sig,
+        status_code: code,
+        status,
+        response_body: resp_body,
+        attempt_count: 1,
+        created_at: now,
+        next_retry_at: next_retry,
+    }
+}
+
+/// Retries a previous webhook delivery with a fresh HMAC-SHA256 timestamp signature.
+pub fn retry_delivery(
+    delivery_id: str,
+) -> oath.model.WebhookDeliveryRow needs { sql.Db, std.sys.Clock, WebhookSender } fails { oath.model.OathError } {
+    let d_opt = try {
+        sql.query_opt<oath.model.WebhookDeliveryRow>(
+            "SELECT id, webhook_id, event_type, doc_id, payload_json, signature_header, status_code, status, response_body, attempt_count, created_at, next_retry_at FROM webhook_deliveries WHERE id = ?",
+            [sql.text(delivery_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(deliv) = d_opt else { fail .NotFound { message: "Webhook delivery not found" } }
+
+    let w_opt = try {
+        sql.query_opt<oath.model.WebhookRow>(
+            "SELECT id, url, secret, events_csv, active, created_at, updated_at FROM webhooks WHERE id = ?",
+            [sql.text(deliv.webhook_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(wh) = w_opt else { fail .NotFound { message: "Parent webhook not found" } }
+
+    let sig = sign_webhook_payload(wh.secret, now_unix_secs(), deliv.payload_json)
+    let (code, status, resp_body) = WebhookSender.deliver(wh.url, sig, deliv.payload_json)
+    let next_attempt = deliv.attempt_count + 1
+    let next_retry = if status == "failed" { add_seconds_rfc3339(600 * next_attempt) } else { "" }
+
+    let _ = try {
+        sql.exec(
+            "UPDATE webhook_deliveries SET signature_header = ?, status_code = ?, status = ?, response_body = ?, attempt_count = ?, next_retry_at = ? WHERE id = ?",
+            [
+                sql.text(sig),
+                sql.int(code),
+                sql.text(status),
+                sql.text(resp_body),
+                sql.int(next_attempt),
+                sql.text(next_retry),
+                sql.text(deliv.id),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    oath.model.WebhookDeliveryRow {
+        id: deliv.id,
+        webhook_id: deliv.webhook_id,
+        event_type: deliv.event_type,
+        doc_id: deliv.doc_id,
+        payload_json: deliv.payload_json,
+        signature_header: sig,
+        status_code: code,
+        status,
+        response_body: resp_body,
+        attempt_count: next_attempt,
+        created_at: deliv.created_at,
+        next_retry_at: next_retry,
+    }
+}
+
+/// Lists recent webhook deliveries ordered newest first.
+pub fn list_deliveries(limit: i64) -> Vec<oath.model.WebhookDeliveryRow> needs { sql.Db } fails { oath.model.OathError } {
+    let lim = if limit <= 0 || limit > 200 { 100 } else { limit }
+    try {
+        sql.query_as<oath.model.WebhookDeliveryRow>(
+            "SELECT id, webhook_id, event_type, doc_id, payload_json, signature_header, status_code, status, response_body, attempt_count, created_at, next_retry_at FROM webhook_deliveries ORDER BY created_at DESC LIMIT ?",
+            [sql.int(lim)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+/// Generates a live OpenAPI 3.1 JSON specification for Oath REST API v1.
+pub fn openapi_spec_json(base_url: str) -> str {
+    let srv = if base_url.trim().is_empty() { "http://127.0.0.1:8080" } else { base_url.trim() }
+    let tmpl = r##"{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Oath Self-Hosted e-Signature API",
+    "version": "1.0.0",
+    "description": "Native Blood self-hosted document signature API. Authenticate using Authorization: Bearer oath_sk_..."
+  },
+  "servers": [{ "url": "__BASE_URL__" }],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "oath_sk_..." }
+    }
+  },
+  "security": [{ "bearerAuth": [] }],
+  "paths": {
+    "/api/v1/documents": {
+      "get": { "summary": "List envelopes", "responses": { "200": { "description": "Array of DocumentSummary" } } },
+      "post": { "summary": "Create envelope (draft or send immediately)", "responses": { "201": { "description": "Created DocumentDetail" } } }
+    },
+    "/api/v1/documents/{id}": {
+      "get": { "summary": "Get envelope detail, signers, fields, and hash-chained audit trail", "responses": { "200": { "description": "DocumentDetail" } } }
+    },
+    "/api/v1/documents/{id}/fields": {
+      "put": { "summary": "Replace placed form fields across PDF pages", "responses": { "200": { "description": "Updated DocumentDetail" } } }
+    },
+    "/api/v1/documents/{id}/send": {
+      "post": { "summary": "Send draft envelope and trigger signer invitations + webhooks", "responses": { "200": { "description": "Sent DocumentDetail" } } }
+    },
+    "/api/v1/documents/{id}/void": {
+      "post": { "summary": "Void pending envelope", "responses": { "200": { "description": "Voided DocumentDetail" } } }
+    },
+    "/api/v1/documents/{id}/signed.pdf": {
+      "get": { "summary": "Download pure-Blood signed PDF and completion certificate", "responses": { "200": { "description": "application/pdf" } } }
+    },
+    "/api/v1/documents/{id}/audit.csv": {
+      "get": { "summary": "Download RFC 4180 hash-chained audit trail CSV", "responses": { "200": { "description": "text/csv" } } }
+    },
+    "/api/v1/templates": {
+      "get": { "summary": "List reusable templates", "responses": { "200": { "description": "Array of TemplateSummary" } } },
+      "post": { "summary": "Create reusable template", "responses": { "201": { "description": "Created TemplateDetail" } } }
+    },
+    "/api/v1/templates/{id}/use": {
+      "post": { "summary": "Instantiate template into envelope", "responses": { "201": { "description": "DocumentDetail" } } }
+    },
+    "/api/v1/templates/{id}/bulk-send": {
+      "post": { "summary": "Bulk send up to 200 envelopes from CSV", "responses": { "200": { "description": "BulkSendResult" } } }
+    },
+    "/api/v1/webhooks": {
+      "get": { "summary": "List webhook subscriptions", "responses": { "200": { "description": "Array of WebhookRow" } } },
+      "post": { "summary": "Create HMAC-SHA256 signed webhook", "responses": { "201": { "description": "Created WebhookRow" } } }
+    },
+    "/api/v1/verify": {
+      "post": { "summary": "Verify SHA-256 document or seal hash", "security": [], "responses": { "200": { "description": "PublicVerifyMatch" } } }
+    }
+  }
+}"##
+    tmpl.replace("__BASE_URL__", srv)
+}

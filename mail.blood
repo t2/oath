@@ -1,0 +1,164 @@
+namespace oath.mail
+
+pub struct OutgoingEmail {
+    pub doc_id: str
+    pub to_email: str
+    pub to_name: str
+    pub subject: str
+    pub body_text: str
+    pub from_addr: str = ""
+}
+
+@derive(std.Json)
+priv struct ResendPayload {
+    from: str
+    to: Vec<str>
+    subject: str
+    text: str
+}
+
+/// Pluggable email delivery service (local SQLite outbox by default, or Resend HTTP API in production).
+pub service Mailer {
+    fn provider_name() -> str;
+    fn send(msg: OutgoingEmail);
+}
+
+priv fn record_outbox(
+    msg: OutgoingEmail,
+    provider: str,
+    status: str,
+    error_msg: str,
+) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    sql.exec(
+        "INSERT INTO outbox_emails(doc_id, to_email, to_name, subject, body_text, provider, status, error_msg, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(msg.doc_id),
+            sql.text(msg.to_email),
+            sql.text(msg.to_name),
+            sql.text(msg.subject),
+            sql.text(msg.body_text),
+            sql.text(provider),
+            sql.text(status),
+            sql.text(error_msg),
+            sql.text(created_at),
+        ],
+    )?
+}
+
+/// Local outbox layer: stores all emails in SQLite for zero-account self-hosted development and inspection.
+pub layer Mailer.Outbox: Mailer needs { sql.Db, std.sys.Clock } {
+    fn provider_name() -> str { "outbox" }
+
+    fn send(msg: OutgoingEmail) {
+        let rows = record_outbox(msg, "outbox", "stored", "") ?? 0
+        if rows < 0 { return }
+    }
+}
+
+/// Production Resend HTTP API layer: sends real transactional emails and logs every delivery in outbox_emails.
+pub layer Mailer.Resend(api_key: str, default_from: str): Mailer needs { sql.Db, std.sys.Clock, http.Client } {
+    fn provider_name() -> str { "resend" }
+
+    fn send(msg: OutgoingEmail) {
+        let from_addr = if msg.from_addr.trim().is_empty() { default_from.clone() } else { msg.from_addr.trim() }
+        let payload = ResendPayload {
+            from: from_addr,
+            to: [msg.to_email.clone()],
+            subject: msg.subject.clone(),
+            text: msg.body_text.clone(),
+        }
+        let status = "sent"
+        let err_text = ""
+        let req_opt = (try http.ClientRequest.post("https://api.resend.com/emails").with_bearer(api_key)).ok()
+        if req_opt is .Some(base_req) {
+            let req = base_req.with_json(payload)
+            try {
+                let resp = http.Client.execute(req)?
+                if !resp.is_ok() {
+                    status = "failed"
+                    err_text = "Resend returned HTTP ${resp.status}"
+                }
+            } catch { e => {
+                status = "failed"
+                err_text = e.describe()
+            } }
+        } else {
+            status = "failed"
+            err_text = "Invalid Resend API key header"
+        }
+        let rows = record_outbox(msg, "resend", status, err_text) ?? 0
+        if rows < 0 { return }
+    }
+}
+
+/// Dispatches invitation emails to all pending signers on a sent document.
+pub fn send_invitations(
+    detail: oath.model.DocumentDetail,
+    branding: oath.model.BrandingConfig,
+    base_url: str,
+) needs { Mailer } {
+    let doc = detail.document
+    let org = if branding.org_name.trim().is_empty() { "Oath" } else { branding.org_name.trim() }
+    for i in 0..detail.signers.len() {
+        let s = detail.signers[i]
+        if s.recipient_kind != "signer" || s.status == "signed" { continue }
+        let link = "$base_url/sign/${s.token}"
+        let body = """
+            Hello ${s.name},
+
+            ${doc.created_by} has requested your signature on "${doc.title}" via $org.
+
+            Open your signing link:
+            $link
+
+            Document SHA-256: ${doc.content_sha256}
+            Deadline: ${doc.expires_at}
+            """
+        Mailer.send(OutgoingEmail {
+            doc_id: doc.id.clone(),
+            to_email: s.email.clone(),
+            to_name: s.name.clone(),
+            subject: "[$org] Signature requested: ${doc.title}",
+            body_text: body,
+            from_addr: branding.email_from.clone(),
+        })
+    }
+}
+
+/// Dispatches completion emails with certificate links to all signers and CC recipients.
+pub fn send_completion_copies(
+    detail: oath.model.DocumentDetail,
+    branding: oath.model.BrandingConfig,
+    base_url: str,
+) needs { Mailer } {
+    let doc = detail.document
+    let org = if branding.org_name.trim().is_empty() { "Oath" } else { branding.org_name.trim() }
+    let cert_link = "$base_url/cert/${doc.id}"
+    let verify_link = "$base_url/verify"
+    for i in 0..detail.signers.len() {
+        let s = detail.signers[i]
+        let body = """
+            Hello ${s.name},
+
+            "${doc.title}" has been signed by all parties and sealed by $org.
+
+            Certificate of Completion:
+            $cert_link
+
+            Verify anytime:
+            $verify_link
+
+            Document SHA-256: ${doc.content_sha256}
+            Completion Seal:  ${doc.seal_hash}
+            """
+        Mailer.send(OutgoingEmail {
+            doc_id: doc.id.clone(),
+            to_email: s.email.clone(),
+            to_name: s.name.clone(),
+            subject: "[$org] Completed & sealed: ${doc.title}",
+            body_text: body,
+            from_addr: branding.email_from.clone(),
+        })
+    }
+}

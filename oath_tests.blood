@@ -1,0 +1,809 @@
+namespace oath
+
+test "sha256 matches standard vector and decodes raw base64 files identically" {
+    let h = oath.crypto.sha256_str("hello")
+    assert h == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+    // "hello" base64 is "aGVsbG8=" — document_digest must hash raw bytes so client-side Web Crypto matches!
+    let b64_digest = oath.crypto.document_digest("", "data:text/plain;base64,aGVsbG8=")
+    assert b64_digest == h
+
+    let d1 = oath.crypto.document_digest("Contract A", "")
+    let d2 = oath.crypto.document_digest("Contract B", "")
+    assert d1 != d2
+}
+
+test "sequential multi-signer flow seals document on final signature" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        oath.store.init_schema()?
+
+        let req = oath.model.CreateDocumentReq {
+            title: "Mutual NDA",
+            description: "Confidentiality agreement",
+            filename: "nda.txt",
+            mime_type: "text/plain",
+            content_text: "Both parties agree to maintain confidentiality.",
+            content_data_url: "",
+            created_by: "Alice",
+            sequential: true,
+            signers: [
+                oath.model.CreateSignerInput { name: "Alice", email: "alice@example.com", role: "Disclosing" },
+                oath.model.CreateSignerInput { name: "Bob", email: "bob@example.com", role: "Receiving" },
+            ],
+        }
+
+        let created = oath.store.create_document(req)?
+        assert created.document.status == "pending"
+        assert created.signers.len() == 2
+        assert created.integrity_ok
+
+        let tok1 = created.signers[0].token.clone()
+        let tok2 = created.signers[1].token.clone()
+
+        let test_client = oath.model.ClientMeta { ip: "127.0.0.1", user_agent: "test-agent" }
+        let view2_early = oath.store.get_signing_view(tok2, test_client)?
+        assert !view2_early.can_sign
+        assert view2_early.waiting_on == "Alice"
+
+        let early_attempt = try {
+            let _ = oath.store.submit_signature(
+                tok2,
+                oath.model.SubmitSignatureReq {
+                    signature_kind: "type",
+                    signature_data: "Bob",
+                    signature_font: "serif",
+                    consent_accepted: true,
+                },
+                test_client,
+            )?
+            false
+        } catch {
+            oath.model.OathError.Conflict { .. } => true
+            _ => ?
+        }
+        assert early_attempt
+
+        let client1 = oath.model.ClientMeta { ip: "10.0.0.1", user_agent: "browser-1" }
+        let view1 = oath.store.get_signing_view(tok1, client1)?
+        assert view1.can_sign
+        assert view1.signer.status == "viewed"
+
+        let signed1 = oath.store.submit_signature(
+            tok1,
+            oath.model.SubmitSignatureReq {
+                signature_kind: "draw",
+                signature_data: "data:image/png;base64,iVBORw0KGgo=",
+                signature_font: "serif",
+                consent_accepted: true,
+                consent_text: "Alice consents.",
+            },
+            client1,
+        )?
+        assert signed1.signer.status == "signed"
+        assert signed1.document.status == "pending"
+
+        let client2 = oath.model.ClientMeta { ip: "10.0.0.2", user_agent: "browser-2" }
+        let view2 = oath.store.get_signing_view(tok2, client2)?
+        assert view2.can_sign
+
+        let signed2 = oath.store.submit_signature(
+            tok2,
+            oath.model.SubmitSignatureReq {
+                signature_kind: "type",
+                signature_data: "Bob Smith",
+                signature_font: "italic",
+                consent_accepted: true,
+                consent_text: "Bob consents.",
+            },
+            client2,
+        )?
+        assert signed2.document.status == "completed"
+        assert !signed2.document.seal_hash.is_empty()
+        assert signed2.integrity_ok
+
+        let v_ok = oath.store.verify_document(
+            created.document.id,
+            "Both parties agree to maintain confidentiality.",
+            "",
+        )?
+        assert v_ok.chain_valid && v_ok.seal_valid && v_ok.content_matches
+
+        let v_bad = oath.store.verify_document(
+            created.document.id,
+            "Both parties agree to maintain confidentiality! (edited)",
+            "",
+        )?
+        assert v_bad.chain_valid && !v_bad.content_matches
+    }
+}
+
+test "draft with all 9 field types, mixed signing order, and CC recipients" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        oath.store.init_schema()?
+
+        let draft = oath.store.create_document(oath.model.CreateDocumentReq {
+            title: "Master Services Agreement",
+            content_text: "MSA Terms",
+            created_by: "Ops",
+            send_now: false,
+            deadline_days: 45,
+            reminder_days: 3,
+            signers: [
+                oath.model.CreateSignerInput { name: "S1", email: "s1@ex.com", sign_order: 1 },
+                oath.model.CreateSignerInput { name: "S2", email: "s2@ex.com", sign_order: 1 },
+                oath.model.CreateSignerInput { name: "S3", email: "s3@ex.com", sign_order: 2 },
+                oath.model.CreateSignerInput { name: "Legal CC", email: "cc@ex.com", recipient_kind: "cc" },
+            ],
+        })?
+        assert draft.document.status == "draft"
+        assert draft.signers.len() == 4
+
+        let s1_id = draft.signers[0].id.clone()
+        let s2_id = draft.signers[1].id.clone()
+        let s3_id = draft.signers[2].id.clone()
+
+        let with_fields = oath.store.save_fields(draft.document.id, [
+            oath.model.FieldInput { id: "f_sig", signer_id: s1_id.clone(), field_type: "signature", label: "Sig 1", required: true },
+            oath.model.FieldInput { id: "f_ini", signer_id: s1_id.clone(), field_type: "initials", label: "Init 1", required: true },
+            oath.model.FieldInput { id: "f_dat", signer_id: s1_id.clone(), field_type: "date", label: "Date", required: true },
+            oath.model.FieldInput { id: "f_nam", signer_id: s1_id.clone(), field_type: "name", label: "Full Name", required: true },
+            oath.model.FieldInput { id: "f_txt", signer_id: s2_id.clone(), field_type: "text", label: "Title", required: true },
+            oath.model.FieldInput { id: "f_num", signer_id: s2_id.clone(), field_type: "number", label: "Seats", required: true },
+            oath.model.FieldInput { id: "f_chk", signer_id: s2_id.clone(), field_type: "checkbox", label: "Agree", required: true },
+            oath.model.FieldInput { id: "f_dd", signer_id: s3_id.clone(), field_type: "dropdown", label: "State", required: true, options_csv: "DE,CA,NY" },
+            oath.model.FieldInput { id: "f_rad", signer_id: s3_id.clone(), field_type: "radio", label: "Plan", required: true, options_csv: "Annual,Monthly" },
+        ])?
+        assert with_fields.fields.len() == 9
+
+        let sent = oath.store.send_document(draft.document.id)?
+        assert sent.document.status == "pending"
+
+        let c = oath.model.ClientMeta { ip: "127.0.0.1", user_agent: "test" }
+        let tok1 = sent.signers[0].token.clone()
+        let tok2 = sent.signers[1].token.clone()
+        let tok3 = sent.signers[2].token.clone()
+
+        // Mixed order: S1 and S2 can both sign simultaneously; S3 must wait
+        assert oath.store.get_signing_view(tok1, c)?.can_sign
+        assert oath.store.get_signing_view(tok2, c)?.can_sign
+        assert !oath.store.get_signing_view(tok3, c)?.can_sign
+
+        // S2 submits invalid number -> BadRequest
+        let bad_num = try {
+            let _ = oath.store.submit_signature(tok2, oath.model.SubmitSignatureReq {
+                consent_accepted: true,
+                field_values: [
+                    oath.model.FieldValueInput { field_id: "f_txt", value: "VP" },
+                    oath.model.FieldValueInput { field_id: "f_num", value: "not-a-number" },
+                    oath.model.FieldValueInput { field_id: "f_chk", value: "true" },
+                ],
+            }, c)?
+            false
+        } catch {
+            oath.model.OathError.BadRequest { .. } => true
+            _ => ?
+        }
+        assert bad_num
+
+        // S2 signs first (out of 1/2 parallel group!)
+        let _ = oath.store.submit_signature(tok2, oath.model.SubmitSignatureReq {
+            consent_accepted: true,
+            field_values: [
+                oath.model.FieldValueInput { field_id: "f_txt", value: "VP Ops" },
+                oath.model.FieldValueInput { field_id: "f_num", value: "25" },
+                oath.model.FieldValueInput { field_id: "f_chk", value: "true" },
+            ],
+        }, c)?
+
+        // S3 still waits on S1
+        assert !oath.store.get_signing_view(tok3, c)?.can_sign
+
+        // S1 signs
+        let _ = oath.store.submit_signature(tok1, oath.model.SubmitSignatureReq {
+            consent_accepted: true,
+            field_values: [
+                oath.model.FieldValueInput { field_id: "f_sig", value: "S1 Signed", value_meta: "italic" },
+                oath.model.FieldValueInput { field_id: "f_ini", value: "S1" },
+                oath.model.FieldValueInput { field_id: "f_dat", value: "2026-12-25" },
+                oath.model.FieldValueInput { field_id: "f_nam", value: "Signer One" },
+            ],
+        }, c)?
+
+        // Now S3 can sign and sees earlier signers' 7 filled fields locked + their own 2 fields!
+        let v3 = oath.store.get_signing_view(tok3, c)?
+        assert v3.can_sign
+        assert v3.fields.len() == 9
+
+        let done = oath.store.submit_signature(tok3, oath.model.SubmitSignatureReq {
+            consent_accepted: true,
+            field_values: [
+                oath.model.FieldValueInput { field_id: "f_dd", value: "DE" },
+                oath.model.FieldValueInput { field_id: "f_rad", value: "Annual" },
+            ],
+        }, c)?
+        assert done.document.status == "completed"
+        assert done.integrity_ok
+
+        // Copy completed envelope to new draft: fields cloned with cleared values!
+        let copied = oath.store.copy_to_draft(draft.document.id)?
+        assert copied.document.status == "draft"
+        assert copied.fields.len() == 9
+        assert copied.fields[0].value.is_empty()
+    }
+}
+
+test "access code, OTP verification, email correction token rotation, soft delete, CSV, and public verify" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        oath.store.init_schema()?
+        let c = oath.model.ClientMeta { ip: "127.0.0.1", user_agent: "test" }
+
+        let created = oath.store.create_document(oath.model.CreateDocumentReq {
+            title: "Verified Security Addendum",
+            content_text: "Top secret security terms.",
+            created_by: "Security",
+            sequential: false,
+            signers: [
+                oath.model.CreateSignerInput { name: "Ada", email: "ada@ex.com", verify_method: "access_code", access_code: "OATH-99" },
+                oath.model.CreateSignerInput { name: "Grace", email: "wrong@ex.com", verify_method: "otp" },
+            ],
+        })?
+
+        let tok_ada = created.signers[0].token.clone()
+        let old_tok_grace = created.signers[1].token.clone()
+        let grace_id = created.signers[1].id.clone()
+
+        // Ada is gated until access code verified; document content is hidden!
+        let gated_ada = oath.store.get_signing_view(tok_ada, c)?
+        assert gated_ada.verification_required
+        assert !gated_ada.can_sign
+        assert gated_ada.document.content_text.is_empty()
+
+        let wrong_code = try {
+            let _ = oath.store.verify_signer_code(tok_ada, "WRONG", c)?
+            false
+        } catch {
+            oath.model.OathError.Unauthorized { .. } => true
+            _ => ?
+        }
+        assert wrong_code
+
+        let unlocked_ada = oath.store.verify_signer_code(tok_ada, "OATH-99", c)?
+        assert !unlocked_ada.verification_required
+        assert unlocked_ada.can_sign
+        assert unlocked_ada.document.content_text == "Top secret security terms."
+
+        // Correct Grace's email -> rotates token; old token must immediately fail NotFound!
+        let corrected = oath.store.correct_signer(created.document.id, grace_id, oath.model.CorrectSignerReq {
+            name: "Grace Hopper",
+            email: "grace@navy.mil",
+        })?
+        let new_tok_grace = corrected.signers[1].token.clone()
+        assert new_tok_grace != old_tok_grace
+
+        let old_revoked = try {
+            let _ = oath.store.get_signing_view(old_tok_grace, c)?
+            false
+        } catch {
+            oath.model.OathError.NotFound { .. } => true
+            _ => ?
+        }
+        assert old_revoked
+
+        // Grace requests OTP and verifies
+        let otp_res = oath.store.request_otp(new_tok_grace, c)?
+        assert otp_res.sent && otp_res.preview_code.len() == 6
+        let unlocked_grace = oath.store.verify_signer_code(new_tok_grace, otp_res.preview_code, c)?
+        assert unlocked_grace.can_sign
+
+        // Manual reminder & settings update
+        let _ = oath.store.update_settings(created.document.id, oath.model.UpdateSettingsReq { deadline_days: 14, reminder_days: 2 })?
+        let rem = oath.store.send_reminder(created.document.id)?
+        assert rem.reminded_count == 2
+
+        // CSV audit export
+        let csv = oath.store.export_audit_csv(created.document.id)?
+        assert csv.starts_with("seq,timestamp_utc,event_type,actor,detail,prev_hash,event_hash")
+        assert csv.contains("signer.corrected")
+        assert csv.contains("signer.verified")
+
+        // Public zero-upload verify by content SHA-256
+        let pub_ok = oath.store.public_verify_by_hash(created.document.content_sha256)?
+        assert pub_ok.found && pub_ok.chain_valid && pub_ok.match_kind == "content_sha256"
+
+        let pub_miss = oath.store.public_verify_by_hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        assert !pub_miss.found
+
+        // 14-day soft delete & cancel
+        let sched = oath.store.schedule_delete(created.document.id)?
+        assert !sched.document.delete_scheduled_at.is_empty()
+        let restored = oath.store.cancel_delete(created.document.id)?
+        assert restored.document.delete_scheduled_at.is_empty()
+    }
+}
+
+test "tamper detection catches altered audit log entries" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        oath.store.init_schema()?
+
+        let created = oath.store.create_document(oath.model.CreateDocumentReq {
+            title: "Audit Integrity Test",
+            content_text: "Immutable terms.",
+            signers: [oath.model.CreateSignerInput { name: "Cara", email: "cara@example.com" }],
+        })?
+
+        let before = oath.store.verify_document(created.document.id, "", "")?
+        assert before.chain_valid
+
+        let _ = sql.exec(
+            "UPDATE audit_events SET detail = 'tampered detail' WHERE doc_id = ? AND seq = 1",
+            [sql.text(created.document.id)],
+        )?
+
+        let after = oath.store.verify_document(created.document.id, "", "")?
+        assert !after.chain_valid
+    }
+}
+
+test "decline and void flows enforce state transitions" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        oath.store.init_schema()?
+
+        let doc_a = oath.store.create_document(oath.model.CreateDocumentReq {
+            title: "Declinable Draft",
+            content_text: "Draft terms.",
+            signers: [oath.model.CreateSignerInput { name: "Dan", email: "dan@example.com" }],
+        })?
+
+        let declined = oath.store.decline_signature(
+            doc_a.signers[0].token,
+            "Clause 4 needs revision",
+            oath.model.ClientMeta { ip: "127.0.0.1", user_agent: "test" },
+        )?
+        assert declined.document.status == "declined"
+        assert declined.signer.status == "declined"
+        assert !declined.can_sign
+
+        let doc_b = oath.store.create_document(oath.model.CreateDocumentReq {
+            title: "Voidable Draft",
+            content_text: "Temporary terms.",
+            signers: [oath.model.CreateSignerInput { name: "Eve", email: "eve@example.com" }],
+        })?
+
+        let voided = oath.store.void_document(doc_b.document.id, "Owner")?
+        assert voided.document.status == "voided"
+        assert voided.integrity_ok
+    }
+}
+
+test "templates, save-as-template, bulk CSV send, branding, and email outbox" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, oath.mail.Mailer.Outbox } {
+        oath.store.init_schema()?
+        oath.templates.init_schema()?
+
+        // Update org branding
+        let b = oath.templates.update_branding(oath.model.BrandingConfig {
+            org_name: "Northwind Legal",
+            logo_url: "https://northwind.example/logo.svg",
+            brand_color: "#0F766E",
+            support_email: "legal@northwind.example",
+            terms_url: "https://northwind.example/terms",
+            privacy_url: "https://northwind.example/privacy",
+            email_from: "Northwind <sign@northwind.example>",
+            disclosure_text: "Custom e-signature disclosure.",
+        })?
+        assert b.org_name == "Northwind Legal" && b.brand_color == "#0F766E"
+
+        // Create envelope with placed field and save it as a reusable template
+        let orig = oath.store.create_document(oath.model.CreateDocumentReq {
+            title: "Contractor NDA",
+            content_text: "NDA Body",
+            created_by: "Elena",
+            send_now: false,
+            signers: [
+                oath.model.CreateSignerInput { name: "Sample", email: "s@ex.com", role: "Contractor", sign_order: 1 },
+            ],
+            fields: [
+                oath.model.FieldInput { signer_index: 0, field_type: "signature", label: "Contractor Sig", required: true },
+            ],
+        })?
+        let tpl = oath.templates.save_envelope_as_template(orig.document.id, oath.model.SaveAsTemplateReq {
+            name: "Standard Contractor NDA",
+            visibility: "team",
+        })?
+        assert tpl.roles.len() == 1 && tpl.fields.len() == 1
+
+        // Use template to create a concrete draft
+        let inst = oath.templates.use_template(tpl.template.id, oath.model.UseTemplateReq {
+            title: "NDA — Ada Lovelace",
+            send_now: true,
+            signers: [oath.model.UseTemplateSignerInput { role_id: tpl.roles[0].id.clone(), name: "Ada", email: "ada@ex.com" }],
+        })?
+        assert inst.document.status == "pending" && inst.fields.len() == 1
+
+        // Send invitations through Outbox mailer
+        oath.mail.send_invitations(inst, b, "https://sign.northwind.example")
+        let outbox = oath.templates.list_outbox()?
+        assert outbox.len() == 1
+        assert outbox[0].to_email == "ada@ex.com"
+        assert outbox[0].subject.contains("Northwind Legal")
+
+        // Bulk CSV send (with header + quoted commas)
+        let csv = "name,email\n\"Lovelace, Ada\",ada@ex.com\nGrace Hopper,grace@ex.com\n"
+        let bulk = oath.templates.bulk_send_csv(tpl.template.id, oath.model.BulkSendReq {
+            csv_text: csv,
+            send_now: true,
+        })?
+        assert bulk.created_count == 2 && bulk.failed_count == 0 && bulk.doc_ids.len() == 2
+
+        // Branded certificate renders custom org name & color
+        let cert_html = oath.certificate.render_certificate(inst, b)
+        assert cert_html.contains("Northwind Legal") && cert_html.contains("#0F766E")
+    }
+}
+
+test "http loopback endpoints serve UI, assets, templates, branding, outbox, verify, CSV, signed PDF, signing flow, and certificate" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        oath.mail.Mailer.Outbox,
+        oath.dev.WebhookSender.RecordOnly,
+        oath.auth.SiemSink.Silent,
+        oath.auth.OidcClient.Mock("oidc-sub-1", "sso@northwind.io", "SSO User"),
+        oath.server.OathApp(oath.server.ServerConfig { base_url: "http://127.0.0.1:8080", trust_proxy: false }),
+    } {
+        oath.store.init_schema()?
+        oath.templates.init_schema()?
+        oath.auth.init_schema()?
+        oath.dev.init_schema()?
+
+        assert http.call(.Get, "/api/health").status == 200
+        assert http.call(.Get, "/api/runtime").status == 200
+        assert http.call(.Get, "/api/branding").status == 200
+        assert http.call(.Get, "/api/templates").status == 200
+        assert http.call(.Get, "/api/outbox").status == 200
+        assert http.call(.Get, "/").status == 200
+        assert http.call(.Get, "/templates").status == 200
+        assert http.call(.Get, "/settings").status == 200
+        assert http.call(.Get, "/outbox").status == 200
+        assert http.call(.Get, "/electronic-signatures").status == 200
+        assert http.call(.Get, "/verify").status == 200
+        assert http.call(.Get, "/logo.svg").content_type.starts_with("image/svg+xml")
+        assert http.call(.Get, "/favicon.svg").content_type.starts_with("image/svg+xml")
+        assert http.call(.Get, "/illustration.svg").content_type.starts_with("image/svg+xml")
+
+        // Vendored PDF.js returns 404 cleanly when absent, and 200 application/javascript when present
+        assert http.call(.Get, "/vendor/pdf.min.js").status == 404
+        std.sys.Fs.make_dir_all("vendor")?
+        std.sys.Fs.write("vendor/pdf.min.js", std.bytes.of_str("/* pdfjs */"))?
+        std.sys.Fs.write("vendor/pdf.worker.min.js", std.bytes.of_str("/* worker */"))?
+        let pdf_js_resp = http.call(.Get, "/vendor/pdf.min.js")
+        assert pdf_js_resp.status == 200 && pdf_js_resp.content_type.starts_with("application/javascript")
+        let pdf_wk_resp = http.call(.Get, "/vendor/pdf.worker.min.js")
+        assert pdf_wk_resp.status == 200 && pdf_wk_resp.content_type.starts_with("application/javascript")
+
+        let create_body = std.json.encode(oath.model.CreateDocumentReq {
+            title: "Consulting Agreement",
+            content_text: "Deliverables due Friday.",
+            created_by: "Trent",
+            sequential: false,
+            send_now: false,
+            signers: [oath.model.CreateSignerInput { name: "Sam", email: "sam@example.com", role: "Consultant" }],
+        })
+        assert http.call(.Post, "/api/documents", "Content-Type: application/json", create_body).status == 201
+
+        let docs = oath.store.list_documents()?
+        assert docs.len() == 1
+        let doc_id = docs[0].id.clone()
+        let detail = oath.store.get_document(doc_id)?
+        let sam_id = detail.signers[0].id.clone()
+
+        // Multi-page field coordinates (Page 1 & Page 2) persist through prepare -> send -> sign
+        let fields_body = std.json.encode(oath.model.UpdateFieldsReq {
+            fields: [
+                oath.model.FieldInput { id: "p1_txt", signer_id: sam_id.clone(), field_type: "text", label: "Company", page: 1, x: 12.5, y: 40.0, width: 30.0, height: 6.0, required: true },
+                oath.model.FieldInput { id: "p2_sig", signer_id: sam_id.clone(), field_type: "signature", label: "Consultant Signature", page: 2, x: 10.0, y: 72.0, width: 34.0, height: 10.0, required: true },
+            ],
+        })
+        assert http.call(.Put, "/api/documents/$doc_id/fields", "Content-Type: application/json", fields_body).status == 200
+        assert http.call(.Post, "/api/documents/$doc_id/send", "Content-Type: application/json", "{}").status == 200
+
+        // Sending triggers outbox invitation email automatically!
+        assert oath.templates.list_outbox()?.len() == 1
+
+        let docs_sent = oath.store.list_documents()?
+        let token = docs_sent[0].next_signer_token.clone()
+        let sha = docs_sent[0].content_sha256.clone()
+
+        let sv_resp = http.call(.Get, "/api/sign/$token")
+        assert sv_resp.status == 200
+        let with_pages = oath.store.get_document(doc_id)?
+        assert with_pages.fields.len() == 2 && with_pages.fields[0].page == 1 && with_pages.fields[1].page == 2
+        let sign_body = std.json.encode(oath.model.SubmitSignatureReq {
+            consent_accepted: true,
+            field_values: [
+                oath.model.FieldValueInput { field_id: "p1_txt", value: "Acme Consulting" },
+                oath.model.FieldValueInput { field_id: "p2_sig", value: "Sam Rivera", value_meta: "italic" },
+            ],
+        })
+        assert http.call(.Post, "/api/sign/$token/sign", "Content-Type: application/json", sign_body).status == 200
+
+        // Completion triggers completion copy email in outbox!
+        assert oath.templates.list_outbox()?.len() == 2
+
+        let cert_resp = http.call(.Get, "/cert/$doc_id")
+        assert cert_resp.status == 200 && cert_resp.content_type.starts_with("text/html")
+
+        let csv_resp = http.call(.Get, "/api/documents/$doc_id/audit.csv")
+        assert csv_resp.status == 200 && csv_resp.content_type.starts_with("text/csv")
+
+        let verify_body = std.json.encode(oath.model.PublicVerifyReq { sha256: sha })
+        assert http.call(.Post, "/api/verify", "Content-Type: application/json", verify_body).status == 200
+        assert http.call(.Get, "/api/documents/does-not-exist").status == 404
+
+        // Pure-Blood signed PDF download & OpenAPI 3.1 spec
+        let pdf_resp = http.call(.Get, "/api/documents/$doc_id/signed.pdf")
+        assert pdf_resp.status == 200 && pdf_resp.content_type.starts_with("application/pdf") && pdf_resp.body.len() > 400
+        let spec_resp = http.call(.Get, "/api/v1/openapi.json")
+        assert spec_resp.status == 200 && spec_resp.content_type.starts_with("application/json")
+    }
+}
+
+test "milestone 3: Argon2id auth, 10-attempt lockout, TOTP 2FA, backup codes, OIDC SSO, GDPR, retention, and 21 CFR Part 11" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        sql.sqlite.Memory,
+        oath.auth.SiemSink.Silent,
+        oath.auth.OidcClient.Mock("okta-99", "alice@acme.io", "Alice SSO"),
+    } {
+        oath.store.init_schema()?
+        oath.templates.init_schema()?
+        oath.auth.init_schema()?
+
+        let client = oath.model.ClientMeta { ip: "10.0.0.5", user_agent: "test" }
+
+        // First-run setup wizard rejects wrong SETUP_TOKEN, succeeds with valid token
+        let bad_setup = try {
+            let _ = oath.auth.setup_initial_admin(
+                oath.model.SetupAdminReq { name: "Admin", email: "admin@acme.io", password: "SuperSecretPassword1!", setup_token: "wrong" },
+                "expected-token",
+                client,
+            )?
+            false
+        } catch {
+            oath.model.OathError.Unauthorized { .. } => true
+            _ => ?
+        }
+        assert bad_setup
+
+        let admin_sess = oath.auth.setup_initial_admin(
+            oath.model.SetupAdminReq { name: "Admin", email: "admin@acme.io", password: "SuperSecretPassword1!", setup_token: "expected-token" },
+            "expected-token",
+            client,
+        )?
+        assert admin_sess.user.role == "admin" && !admin_sess.session_token.is_empty()
+        assert oath.auth.authenticate_session(admin_sess.session_token)?.is_some()
+
+        // Domain signup policy enforcement
+        let _ = oath.auth.update_security_settings(oath.model.SecuritySettings {
+            signup_policy: "domain",
+            allowed_domain: "acme.io",
+            oidc_enabled: 1,
+            oidc_provider_name: "Okta",
+            oidc_issuer: "https://acme.okta.com",
+            oidc_client_id: "oath-client",
+        })?
+
+        let wrong_domain = try {
+            let _ = oath.auth.register_user(
+                oath.model.RegisterUserReq { name: "Outsider", email: "eve@evil.com", password: "Password123!" },
+                false,
+                "",
+                client,
+            )?
+            false
+        } catch {
+            oath.model.OathError.Unauthorized { .. } => true
+            _ => ?
+        }
+        assert wrong_domain
+
+        let member = oath.auth.register_user(
+            oath.model.RegisterUserReq { name: "Bob Member", email: "bob@acme.io", password: "MemberPassword1!" },
+            false,
+            "",
+            client,
+        )?
+        assert member.role == "member"
+
+        // TOTP 2FA setup, live code confirmation, login challenge, and single-use backup code
+        let totp = oath.auth.start_totp_setup(admin_sess.user.id, "Acme")?
+        assert totp.backup_codes.len() == 8 && totp.otpauth_uri.starts_with("otpauth://totp/")
+        let now_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let live_code = oath.crypto.totp_code_at(totp.secret, now_s)
+        let confirmed = oath.auth.confirm_totp(admin_sess.user.id, live_code, client)?
+        assert confirmed.totp_enabled
+
+        let need_2fa = oath.auth.login_password(
+            oath.model.LoginReq { email: "admin@acme.io", password: "SuperSecretPassword1!" },
+            client,
+        )?
+        assert need_2fa.totp_required && need_2fa.session_token.is_empty()
+
+        let with_backup = oath.auth.login_password(
+            oath.model.LoginReq { email: "admin@acme.io", password: "SuperSecretPassword1!", totp_code: totp.backup_codes[0].clone() },
+            client,
+        )?
+        assert !with_backup.totp_required && !with_backup.session_token.is_empty()
+
+        // Reusing the same single-use backup code must fail!
+        let reused_backup = try {
+            let _ = oath.auth.login_password(
+                oath.model.LoginReq { email: "admin@acme.io", password: "SuperSecretPassword1!", totp_code: totp.backup_codes[0].clone() },
+                client,
+            )?
+            false
+        } catch {
+            oath.model.OathError.Unauthorized { .. } => true
+            _ => ?
+        }
+        assert reused_backup
+
+        // 10-attempt account lockout on Bob
+        for _ in 0..10 {
+            let _ = (try oath.auth.login_password(
+                oath.model.LoginReq { email: "bob@acme.io", password: "wrong-password" },
+                client,
+            )).ok()
+        }
+        let locked = try {
+            let _ = oath.auth.login_password(
+                oath.model.LoginReq { email: "bob@acme.io", password: "MemberPassword1!" },
+                client,
+            )?
+            false
+        } catch {
+            oath.model.OathError.Unauthorized { .. } => true
+            _ => ?
+        }
+        assert locked
+
+        // OIDC SSO PKCE start + callback JIT provisioning
+        let oidc_start = oath.auth.start_oidc_login("https://sign.acme.io")?
+        assert oidc_start.authorize_url.contains("code_challenge_method=S256")
+        let sso_sess = oath.auth.complete_oidc_callback(
+            oath.auth.OidcCallbackInput { code: "auth-code-123", state: oidc_start.state, base_url: "https://sign.acme.io" },
+            client,
+        )?
+        assert sso_sess.user.email == "alice@acme.io" && sso_sess.user.oidc_linked
+
+        // 21 CFR Part 11 enforcement: requires signature meaning + password re-auth + blocks GDPR erasure & retention purge
+        let _ = oath.auth.update_security_settings(oath.model.SecuritySettings { part11_mode: 1, retention_days: 30 })?
+        let doc = oath.store.create_document(oath.model.CreateDocumentReq {
+            title: "Batch Release Protocol",
+            content_text: "GMP Batch #42",
+            created_by: "Admin",
+            owner_user_id: admin_sess.user.id.clone(),
+            signers: [oath.model.CreateSignerInput { name: "Admin", email: "admin@acme.io" }],
+        })?
+
+        let missing_meaning = try {
+            oath.auth.enforce_part11_before_sign(
+                "admin@acme.io",
+                oath.model.SubmitSignatureReq { consent_accepted: true, signature_data: "Admin" },
+                client,
+            )?
+            false
+        } catch {
+            oath.model.OathError.BadRequest { .. } => true
+            _ => ?
+        }
+        assert missing_meaning
+
+        let bad_reauth = try {
+            oath.auth.enforce_part11_before_sign(
+                "admin@acme.io",
+                oath.model.SubmitSignatureReq { consent_accepted: true, signature_data: "Admin", signature_meaning: "Approval", auth_password: "wrong" },
+                client,
+            )?
+            false
+        } catch {
+            oath.model.OathError.Unauthorized { .. } => true
+            _ => ?
+        }
+        assert bad_reauth
+
+        oath.auth.enforce_part11_before_sign(
+            "admin@acme.io",
+            oath.model.SubmitSignatureReq { consent_accepted: true, signature_data: "Admin", signature_meaning: "Approval", auth_password: "SuperSecretPassword1!" },
+            client,
+        )?
+
+        let ret_blocked = oath.auth.run_retention_sweep("admin@acme.io", client)?
+        assert ret_blocked.blocked_by_part11
+
+        // Turn off Part 11 -> GDPR export & erasure succeed cleanly
+        let _ = oath.auth.update_security_settings(oath.model.SecuritySettings { part11_mode: 0 })?
+        let gdpr_exp = oath.auth.gdpr_export_signer("admin@acme.io", "admin@acme.io", client)?
+        assert gdpr_exp.document_count == 1 && gdpr_exp.signer_records.len() == 1
+        let gdpr_erased = oath.auth.gdpr_erase_signer(oath.model.GdprEraseReq { email: "admin@acme.io", confirm: true }, "admin@acme.io", client)?
+        assert gdpr_erased.anonymized_signers == 1
+        assert oath.auth.list_site_audit(50)?.len() >= 5
+        assert doc.document.owner_user_id == admin_sess.user.id
+    }
+}
+
+test "milestone 4: API v1 keys, HMAC-SHA256 signed webhooks, retry, embedded CSP, and pure-Blood signed PDF" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        oath.mail.Mailer.Outbox,
+        oath.dev.WebhookSender.RecordOnly,
+        oath.auth.SiemSink.Silent,
+        oath.auth.OidcClient.Mock("sub-1", "dev@acme.io", "Dev"),
+        oath.server.OathApp(oath.server.ServerConfig { base_url: "https://oath.acme.io", trust_proxy: false }),
+    } {
+        oath.store.init_schema()?
+        oath.templates.init_schema()?
+        oath.auth.init_schema()?
+        oath.dev.init_schema()?
+
+        // API v1 rejects unauthenticated requests
+        assert http.call(.Get, "/api/v1/documents").status == 401
+
+        // Create hashed API key and call /api/v1/documents with Bearer auth
+        let key_res = oath.dev.create_api_key(oath.model.CreateApiKeyReq { name: "CI Integration" }, "admin@acme.io")?
+        assert key_res.raw_key.starts_with("oath_sk_")
+        let auth_hdr = "Authorization: Bearer ${key_res.raw_key}"
+        assert http.call(.Get, "/api/v1/documents", auth_hdr, "").status == 200
+
+        // Register HMAC-SHA256 webhook and create + send envelope via API v1
+        let wh = oath.dev.create_webhook(oath.model.CreateWebhookReq {
+            url: "https://hooks.acme.io/oath",
+            events_csv: "sent,signed,completed",
+            secret: "whsec_test_secret",
+        })?
+        let sig_check = oath.dev.sign_webhook_payload("whsec_test_secret", 1700000000, "{\"ok\":true}")
+        assert sig_check.starts_with("t=1700000000,v1=")
+
+        let doc_json = std.json.encode(oath.model.CreateDocumentReq {
+            title: "API v1 Contract",
+            content_text: "Signed via API v1 and webhooks.",
+            created_by: "API",
+            signers: [oath.model.CreateSignerInput { name: "Jordan", email: "jordan@acme.io" }],
+        })
+        let create_resp = http.call(.Post, "/api/v1/documents", "Content-Type: application/json\r\n$auth_hdr", doc_json)
+        assert create_resp.status == 201
+
+        // Webhook 'sent' delivery was signed and logged!
+        let delivs = oath.dev.list_deliveries(10)?
+        assert delivs.len() == 1 && delivs[0].event_type == "sent" && delivs[0].signature_header.contains("v1=")
+
+        // Retry & test webhook delivery
+        let retried = oath.dev.retry_delivery(delivs[0].id)?
+        assert retried.attempt_count == 2
+        let ping = oath.dev.send_test_webhook(wh.id)?
+        assert ping.event_type == "webhook.test" && ping.status == "delivered"
+
+        // Revoking API key immediately blocks /api/v1/*
+        let _ = oath.dev.revoke_api_key(key_res.key.id)?
+        assert http.call(.Get, "/api/v1/documents", auth_hdr, "").status == 401
+
+        // Embedded signing CSP frame-ancestors reflects configured origins
+        let _ = oath.auth.update_security_settings(oath.model.SecuritySettings {
+            embed_allowed_origins: "https://app.acme.io https://portal.acme.io",
+        })?
+        let sign_page = http.call(.Get, "/sign/test-token?embed=1")
+        assert sign_page.status == 200
+
+        // Signed PDF generated purely in Blood starts with %PDF-1.4
+        let docs = oath.store.list_documents()?
+        let detail = oath.store.get_document(docs[0].id)?
+        let pdf_bytes = oath.pdf.render_signed_pdf(detail, oath.model.BrandingConfig { org_name: "Acme Legal" })
+        assert pdf_bytes.len() > 500 && pdf_bytes[0] == '%' && pdf_bytes[1] == 'P' && pdf_bytes[2] == 'D' && pdf_bytes[3] == 'F'
+    }
+}

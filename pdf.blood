@@ -1,0 +1,237 @@
+namespace oath.pdf
+
+priv fn pdf_escape_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '(' {
+            out.push_str("\\(")
+        } else if b == ')' {
+            out.push_str("\\)")
+        } else if b >= 32 && b <= 126 {
+            out.push_byte(b)
+        } else if b == '\t' {
+            out.push_str("  ")
+        } else {
+            out.push_byte(' ')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wrap_line(line: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if line.is_empty() {
+        out.push("")
+        return out
+    }
+    let cur = std.bytes.Bytes.new()
+    let words = line.split(" ")
+    for i in 0..words.len() {
+        let w = words[i]
+        if cur.len() > 0 && cur.len() + 1 + w.len() > max_chars {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+        }
+        if cur.len() > 0 {
+            cur.push_byte(' ')
+        }
+        cur.push_str(w)
+    }
+    if cur.len() > 0 {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn push_text(mut s: std.bytes.Bytes, font: str, size: str, x: i64, y: i64, text: str) {
+    let safe = pdf_escape_ascii(text)
+    s.push_str("BT /$font $size Tf $x $y Td ($safe) Tj ET\n")
+}
+
+priv fn build_pdf_document(page_streams: Vec<str>) -> Vec<u8> {
+    // Object 1: Catalog, Object 2: Pages, Object 3: Helvetica, Object 4: Helvetica-Bold, Object 5: Courier
+    // For each page i (0..n): Page obj = 6 + 2*i, Content obj = 7 + 2*i
+    let n = page_streams.len()
+    let kids = std.bytes.Bytes.new()
+    for i in 0..n {
+        if i > 0 { kids.push_byte(' ') }
+        let page_obj_id = (6 + 2 * i).to_i64()
+        kids.push_str("$page_obj_id 0 R")
+    }
+    let kids_str = kids.to_str() ?? ""
+
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [$kids_str] /Count ${n.to_i64()} >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
+
+    for i in 0..n {
+        let content_id = (7 + 2 * i).to_i64()
+        let stream = page_streams[i]
+        objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents $content_id 0 R >>")
+        objs.push("<< /Length ${stream.len()} >>\nstream\n${stream}endstream")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("%PDF-1.4\n%")
+    out.push_byte(0xE2)
+    out.push_byte(0xE3)
+    out.push_byte(0xCF)
+    out.push_byte(0xD3)
+    out.push_byte('\n')
+    let offsets: Vec<u64> = []
+    for i in 0..objs.len() {
+        offsets.push(out.len())
+        let obj_num = (i + 1).to_i64()
+        out.push_str("$obj_num 0 obj\n")
+        out.push_str(objs[i])
+        out.push_str("\nendobj\n")
+    }
+
+    let xref_off = out.len()
+    let total = (objs.len() + 1).to_i64()
+    out.push_str("xref\n0 $total\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        let off = offsets[i]
+        let digits = std.text.show(off)
+        let pad_len = if digits.len() < 10 { 10 - digits.len() } else { 0 }
+        for _ in 0..pad_len {
+            out.push_byte('0')
+        }
+        out.push_str("$digits 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size $total /Root 1 0 R >>\nstartxref\n${xref_off}\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Generates a native pure-Blood multi-page PDF 1.4 containing the agreement record, field values, signer proofs, and audit trail.
+pub fn render_signed_pdf(
+    detail: oath.model.DocumentDetail,
+    branding: oath.model.BrandingConfig,
+) -> Vec<u8> {
+    let doc = detail.document
+    let org = if branding.org_name.trim().is_empty() { "Oath" } else { branding.org_name.trim() }
+    let pages: Vec<str> = []
+
+    // Page(s) 1..K: Agreement Content / Original File Reference + Filled Field Summary
+    let body_lines: Vec<str> = []
+    if !doc.content_text.trim().is_empty() {
+        let raw_lines = doc.content_text.lines()
+        for i in 0..raw_lines.len() {
+            let wrapped = wrap_line(raw_lines[i], 86)
+            for j in 0..wrapped.len() {
+                body_lines.push(wrapped[j].clone())
+            }
+        }
+    } else {
+        body_lines.push("Attached Binary Document Reference")
+        body_lines.push("Filename: ${doc.filename}")
+        body_lines.push("MIME Type: ${doc.mime_type}")
+        body_lines.push("Exact Original SHA-256: ${doc.content_sha256}")
+        body_lines.push("")
+        body_lines.push("This sealed execution bundle cryptographically binds the original binary file")
+        body_lines.push("above to the completed form fields, signatures, and hash-chained audit trail below.")
+    }
+
+    let line_idx: u64 = 0
+    let page_num: i64 = 1
+    while line_idx < body_lines.len() || page_num == 1 {
+        let s = std.bytes.Bytes.with_capacity(4096)
+        s.push_str("0.07 0.07 0.07 rg\n")
+        push_text(mut s, "F2", "15", 50, 742, doc.title)
+        s.push_str("0.42 0.42 0.42 rg\n")
+        push_text(mut s, "F1", "9", 50, 725, "$org  |  Status: ${doc.status}  |  ID: ${doc.id}")
+        s.push_str("0.85 0.85 0.83 RG 0.75 w 50 715 m 562 715 l S\n")
+        s.push_str("0.15 0.15 0.15 rg\n")
+
+        let y: i64 = 692
+        while line_idx < body_lines.len() && y >= 76 {
+            push_text(mut s, "F1", "10", 50, y, body_lines[line_idx])
+            y -= 14
+            line_idx += 1
+        }
+
+        s.push_str("0.50 0.50 0.50 rg\n")
+        push_text(mut s, "F3", "8", 50, 42, "SHA-256: ${doc.content_sha256}  |  Page $page_num")
+        pages.push(s.to_str() ?? "")
+        page_num += 1
+        if line_idx >= body_lines.len() { break }
+    }
+
+    // Final Certificate & Execution Summary Page
+    let cert = std.bytes.Bytes.with_capacity(4096)
+    cert.push_str("0.07 0.07 0.07 rg\n")
+    push_text(mut cert, "F2", "16", 50, 742, "$org - Certificate of Completion & Audit Trail")
+    cert.push_str("0.42 0.42 0.42 rg\n")
+    push_text(mut cert, "F1", "9.5", 50, 724, "Document: ${doc.title} (${doc.id})  |  Status: ${doc.status}")
+    cert.push_str("0.85 0.85 0.83 RG 0.75 w 50 712 m 562 712 l S\n")
+
+    cert.push_str("0.15 0.15 0.15 rg\n")
+    push_text(mut cert, "F3", "8.5", 50, 694, "Document SHA-256 : ${doc.content_sha256}")
+    let seal_line = if doc.seal_hash.is_empty() { "Pending final signatures" } else { doc.seal_hash.clone() }
+    push_text(mut cert, "F3", "8.5", 50, 680, "Completion Seal  : $seal_line")
+    push_text(mut cert, "F3", "8.5", 50, 666, "Integrity Check  : ${detail.integrity_note}")
+
+    let cy: i64 = 640
+    cert.push_str("0.07 0.07 0.07 rg\n")
+    push_text(mut cert, "F2", "11", 50, cy, "Signers & Execution Evidence")
+    cy -= 16
+    cert.push_str("0.18 0.18 0.18 rg\n")
+    for i in 0..detail.signers.len() {
+        if cy < 260 { break }
+        let sg = detail.signers[i]
+        let meaning_str = if sg.signature_meaning.is_empty() { "" } else { " | Meaning: ${sg.signature_meaning}" }
+        push_text(mut cert, "F2", "9.5", 54, cy, "#${sg.sign_order} ${sg.name} <${sg.email}> [${sg.recipient_kind}/${sg.status}]$meaning_str")
+        cy -= 13
+        let sig_desc = if sg.status == "signed" {
+            if sg.signature_kind == "draw" { "Hand-drawn ink signature (PNG)" } else { "Typed signature: ${sg.signature_data}" }
+        } else if sg.status == "declined" {
+            "Declined: ${sg.declined_reason}"
+        } else {
+            "Pending"
+        }
+        push_text(mut cert, "F1", "8.5", 62, cy, "Proof: $sig_desc  |  Signed: ${sg.signed_at}  |  IP: ${sg.signer_ip}")
+        cy -= 16
+    }
+
+    if detail.fields.len() > 0 && cy > 190 {
+        cy -= 6
+        cert.push_str("0.07 0.07 0.07 rg\n")
+        push_text(mut cert, "F2", "11", 50, cy, "Completed Form Fields (${detail.fields.len()})")
+        cy -= 15
+        cert.push_str("0.20 0.20 0.20 rg\n")
+        for i in 0..detail.fields.len() {
+            if cy < 150 { break }
+            let f = detail.fields[i]
+            let v_show = if f.value.starts_with("data:image/png;base64,") { "[Drawn Ink PNG]" } else if f.value.is_empty() { "(empty)" } else { f.value.clone() }
+            push_text(mut cert, "F1", "8.5", 54, cy, "Page ${f.page} | ${f.label} (${f.field_type}): $v_show")
+            cy -= 12
+        }
+    }
+
+    if detail.audit.len() > 0 && cy > 110 {
+        cy -= 8
+        cert.push_str("0.07 0.07 0.07 rg\n")
+        push_text(mut cert, "F2", "11", 50, cy, "Hash-Chained Audit Trail (${detail.audit.len()} events)")
+        cy -= 14
+        cert.push_str("0.25 0.25 0.25 rg\n")
+        for i in 0..detail.audit.len() {
+            if cy < 72 { break }
+            let ev = detail.audit[i]
+            let short_hash = if ev.event_hash.len() >= 12 { ev.event_hash[0..12] } else { ev.event_hash }
+            push_text(mut cert, "F3", "7.5", 54, cy, "#${ev.seq} ${ev.created_at} ${ev.event_type} [${ev.actor}] ($short_hash)")
+            cy -= 11
+        }
+    }
+
+    cert.push_str("0.50 0.50 0.50 rg\n")
+    push_text(mut cert, "F1", "7.5", 50, 44, "Generated natively by Oath (Blood v0.0.23). Note: Blood std.crypto is pre-alpha/unaudited; not a qualified PAdES/X.509 certificate.")
+    pages.push(cert.to_str() ?? "")
+
+    build_pdf_document(pages)
+}

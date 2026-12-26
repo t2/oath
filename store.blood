@@ -1,0 +1,1609 @@
+namespace oath.store
+
+priv const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+priv const MAX_SIGNERS: u64 = 25
+
+priv fn map_sql_err(err: sql.Error) -> oath.model.OathError {
+    match err {
+        .NotFound => .NotFound { message: "Record not found" }
+        .UniqueViolation => .Conflict { message: "Duplicate record conflict" }
+        _ => .Internal { message: "Database operation failed" }
+    }
+}
+
+priv fn now_ts() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.sys.Clock.wall()
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(now_ts())
+}
+
+priv fn add_seconds_rfc3339(secs: i64) -> str needs { std.sys.Clock } {
+    let base = now_ts()
+    let target = (try std.time.add(base, std.time.seconds(secs))).ok() ?? base
+    std.time.format_rfc3339(target)
+}
+
+priv fn is_past_rfc3339(ts_str: str) -> bool needs { std.sys.Clock } {
+    if ts_str.is_empty() { return false }
+    let .Some(target) = (try std.time.parse_rfc3339(ts_str)).ok() else { return false }
+    now_ts().ns > target.ns
+}
+
+priv fn is_valid_field_type(t: str) -> bool {
+    t == "signature"
+        || t == "initials"
+        || t == "date"
+        || t == "name"
+        || t == "text"
+        || t == "number"
+        || t == "checkbox"
+        || t == "dropdown"
+        || t == "radio"
+}
+
+priv fn is_valid_verify_method(m: str) -> bool {
+    m == "none" || m == "access_code" || m == "otp"
+}
+
+priv fn is_valid_reminder_days(d: i64) -> bool {
+    d == 0 || d == 1 || d == 2 || d == 3 || d == 7
+}
+
+priv fn clamp_deadline_days(d: i64) -> i64 {
+    if d < 3 { 3 } else if d > 90 { 90 } else { d }
+}
+
+@derive(sql.Row)
+priv struct SignerAuthRow {
+    id: str
+    access_code_hash: str
+    otp_code_hash: str
+    otp_expires_at: str
+}
+
+/// Creates the SQLite schema for Oath envelopes, signers, placed fields, and hash-chained audit events.
+pub fn init_schema() needs { sql.Db } fails { oath.model.OathError } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS documents (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            filename TEXT NOT NULL DEFAULT '',
+            mime_type TEXT NOT NULL DEFAULT 'text/plain',
+            content_text TEXT NOT NULL DEFAULT '',
+            content_data_url TEXT NOT NULL DEFAULT '',
+            content_sha256 TEXT NOT NULL,
+            status TEXT NOT NULL,
+            sequential INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            sent_at TEXT NOT NULL DEFAULT '',
+            expires_at TEXT NOT NULL DEFAULT '',
+            reminder_days INTEGER NOT NULL DEFAULT 0,
+            last_reminded_at TEXT NOT NULL DEFAULT '',
+            completed_at TEXT NOT NULL DEFAULT '',
+            delete_scheduled_at TEXT NOT NULL DEFAULT '',
+            seal_hash TEXT NOT NULL DEFAULT '',
+            owner_user_id TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS signers (
+            id TEXT PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'Signer',
+            recipient_kind TEXT NOT NULL DEFAULT 'signer',
+            sign_order INTEGER NOT NULL,
+            token TEXT NOT NULL UNIQUE,
+            token_hash TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL,
+            verify_method TEXT NOT NULL DEFAULT 'none',
+            access_code_hash TEXT NOT NULL DEFAULT '',
+            otp_code_hash TEXT NOT NULL DEFAULT '',
+            otp_expires_at TEXT NOT NULL DEFAULT '',
+            verified_at TEXT NOT NULL DEFAULT '',
+            signature_kind TEXT NOT NULL DEFAULT '',
+            signature_data TEXT NOT NULL DEFAULT '',
+            signature_font TEXT NOT NULL DEFAULT '',
+            signer_ip TEXT NOT NULL DEFAULT '',
+            user_agent TEXT NOT NULL DEFAULT '',
+            signed_at TEXT NOT NULL DEFAULT '',
+            declined_reason TEXT NOT NULL DEFAULT '',
+            consent_text TEXT NOT NULL DEFAULT '',
+            signature_meaning TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (doc_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_signers_doc_id ON signers(doc_id, sign_order);
+        CREATE INDEX IF NOT EXISTS idx_signers_token_hash ON signers(token_hash);
+
+        CREATE TABLE IF NOT EXISTS fields (
+            id TEXT PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            signer_id TEXT NOT NULL,
+            field_type TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            page INTEGER NOT NULL DEFAULT 1,
+            x REAL NOT NULL DEFAULT 10.0,
+            y REAL NOT NULL DEFAULT 72.0,
+            width REAL NOT NULL DEFAULT 28.0,
+            height REAL NOT NULL DEFAULT 8.0,
+            required INTEGER NOT NULL DEFAULT 1,
+            options_csv TEXT NOT NULL DEFAULT '',
+            value TEXT NOT NULL DEFAULT '',
+            value_meta TEXT NOT NULL DEFAULT '',
+            filled_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (doc_id) REFERENCES documents(id) ON DELETE CASCADE,
+            FOREIGN KEY (signer_id) REFERENCES signers(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_fields_doc_id ON fields(doc_id, page);
+
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            event_hash TEXT NOT NULL,
+            FOREIGN KEY (doc_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_doc_seq ON audit_events(doc_id, seq);
+        """
+    try { sql.exec_script(ddl)? } catch { e => fail map_sql_err(e) }
+    let _ = (try sql.exec("ALTER TABLE documents ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''", [])).ok()
+    let _ = (try sql.exec("ALTER TABLE signers ADD COLUMN signature_meaning TEXT NOT NULL DEFAULT ''", [])).ok()
+}
+
+priv struct AuditRecord {
+    doc_id: str
+    event_type: str
+    actor: str
+    detail: str
+}
+
+priv fn append_audit(
+    rec: AuditRecord,
+) -> oath.model.AuditRow needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let existing = try {
+        sql.query_as<oath.model.AuditRow>(
+            "SELECT id, doc_id, seq, event_type, actor, detail, created_at, prev_hash, event_hash FROM audit_events WHERE doc_id = ? ORDER BY seq DESC LIMIT 1",
+            [sql.text(rec.doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let prev_hash = if existing.len() > 0 { existing[0].event_hash.clone() } else { GENESIS_HASH }
+    let next_seq: i64 = if existing.len() > 0 { existing[0].seq + 1 } else { 1 }
+    let created_at = now_rfc3339()
+    let event_hash = oath.crypto.audit_event_hash(oath.crypto.AuditHashInput {
+        prev_hash: prev_hash.clone(),
+        doc_id: rec.doc_id.clone(),
+        seq: next_seq,
+        event_type: rec.event_type.clone(),
+        actor: rec.actor.clone(),
+        detail: rec.detail.clone(),
+        created_at: created_at.clone(),
+    })
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO audit_events(doc_id, seq, event_type, actor, detail, created_at, prev_hash, event_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(rec.doc_id),
+                sql.int(next_seq),
+                sql.text(rec.event_type),
+                sql.text(rec.actor),
+                sql.text(rec.detail),
+                sql.text(created_at),
+                sql.text(prev_hash),
+                sql.text(event_hash),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    oath.model.AuditRow {
+        id: next_seq,
+        doc_id: rec.doc_id.clone(),
+        seq: next_seq,
+        event_type: rec.event_type.clone(),
+        actor: rec.actor.clone(),
+        detail: rec.detail.clone(),
+        created_at,
+        prev_hash,
+        event_hash,
+    }
+}
+
+priv fn fetch_document_row(doc_id: str) -> oath.model.DocumentRow needs { sql.Db } fails { oath.model.OathError } {
+    let opt = try {
+        sql.query_opt<oath.model.DocumentRow>(
+            "SELECT id, title, description, filename, mime_type, content_text, content_data_url, content_sha256, status, sequential, created_by, created_at, sent_at, expires_at, reminder_days, last_reminded_at, completed_at, delete_scheduled_at, seal_hash, owner_user_id FROM documents WHERE id = ?",
+            [sql.text(doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(doc) = opt else { fail .NotFound { message: "Document not found" } }
+    doc
+}
+
+priv fn expire_if_needed(doc: oath.model.DocumentRow) -> oath.model.DocumentRow needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    if doc.status == "pending" && is_past_rfc3339(doc.expires_at) {
+        let _ = try {
+            sql.exec("UPDATE documents SET status = 'expired' WHERE id = ? AND status = 'pending'", [sql.text(doc.id)])?
+        } catch { e => fail map_sql_err(e) }
+        let _ = append_audit(AuditRecord {
+            doc_id: doc.id.clone(),
+            event_type: "document.expired",
+            actor: "Oath Scheduler",
+            detail: "Signing deadline passed (${doc.expires_at})",
+        })?
+        return fetch_document_row(doc.id)?
+    }
+    doc.clone()
+}
+
+priv fn fetch_signers(doc_id: str) -> Vec<oath.model.SignerRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_as<oath.model.SignerRow>(
+            "SELECT id, doc_id, name, email, role, recipient_kind, sign_order, token, token_hash, status, verify_method, verified_at, signature_kind, signature_data, signature_font, signer_ip, user_agent, signed_at, declined_reason, consent_text, signature_meaning FROM signers WHERE doc_id = ? ORDER BY recipient_kind DESC, sign_order ASC, rowid ASC",
+            [sql.text(doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+priv fn fetch_fields(doc_id: str) -> Vec<oath.model.FieldRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_as<oath.model.FieldRow>(
+            "SELECT id, doc_id, signer_id, field_type, label, page, x, y, width, height, required, options_csv, value, value_meta, filled_at FROM fields WHERE doc_id = ? ORDER BY page ASC, y ASC, x ASC",
+            [sql.text(doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+priv fn fetch_audit(doc_id: str) -> Vec<oath.model.AuditRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_as<oath.model.AuditRow>(
+            "SELECT id, doc_id, seq, event_type, actor, detail, created_at, prev_hash, event_hash FROM audit_events WHERE doc_id = ? ORDER BY seq ASC",
+            [sql.text(doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+priv fn build_signer_summary(signers: [oath.model.SignerRow], fields: [oath.model.FieldRow]) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for i in 0..signers.len() {
+        let s = signers[i]
+        if s.recipient_kind != "signer" { continue }
+        let sig_hash = oath.crypto.sha256_str(s.signature_data)
+        if count > 0 { out.push_str(";") }
+        out.push_str("${s.id}:${s.email}:${s.signed_at}:${sig_hash}")
+        count += 1
+    }
+    for j in 0..fields.len() {
+        let f = fields[j]
+        if !f.value.is_empty() {
+            let val_hash = oath.crypto.sha256_str(f.value)
+            out.push_str("|f:${f.id}:${f.signer_id}:$val_hash")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Evaluates cryptographic integrity of a document's audit hash chain and completion seal.
+pub fn check_integrity(
+    doc: oath.model.DocumentRow,
+    signers: [oath.model.SignerRow],
+    fields: [oath.model.FieldRow],
+    audit: [oath.model.AuditRow],
+) -> (bool, bool, str) {
+    if audit.len() == 0 {
+        return (false, false, "Audit log is empty")
+    }
+    let expected_prev = GENESIS_HASH
+    for i in 0..audit.len() {
+        let ev = audit[i]
+        let expected_seq: i64 = (i + 1).to_i64()
+        if ev.seq != expected_seq {
+            return (false, false, "Audit sequence mismatch at index $i")
+        }
+        if ev.prev_hash != expected_prev {
+            return (false, false, "Broken hash chain link at event #${ev.seq}")
+        }
+        let computed = oath.crypto.audit_event_hash(oath.crypto.AuditHashInput {
+            prev_hash: ev.prev_hash.clone(),
+            doc_id: ev.doc_id.clone(),
+            seq: ev.seq,
+            event_type: ev.event_type.clone(),
+            actor: ev.actor.clone(),
+            detail: ev.detail.clone(),
+            created_at: ev.created_at.clone(),
+        })
+        if computed != ev.event_hash {
+            return (false, false, "Tampered audit event detected at #${ev.seq}")
+        }
+        expected_prev = ev.event_hash.clone()
+    }
+
+    if doc.status == "completed" {
+        let summary = build_signer_summary(signers, fields)
+        let expected_seal = oath.crypto.seal_digest(doc.id, doc.content_sha256, summary)
+        if doc.seal_hash != expected_seal {
+            return (true, false, "Completion seal hash does not match signed records")
+        }
+        return (true, true, "Hash chain (${audit.len()} events) and completion seal verified")
+    }
+
+    (true, true, "Hash chain verified (${audit.len()} events)")
+}
+
+priv fn insert_field_rows(
+    doc_id: str,
+    signers: [oath.model.SignerRow],
+    fields: [oath.model.FieldInput],
+) needs { sql.Db, std.sys.Random } fails { oath.model.OathError } {
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let ftype = f.field_type.trim()
+        if !is_valid_field_type(ftype) {
+            fail .BadRequest { message: "Unsupported field type: $ftype" }
+        }
+        let resolved_signer_id = ""
+        if !f.signer_id.trim().is_empty() {
+            for k in 0..signers.len() {
+                if signers[k].id == f.signer_id.trim() && signers[k].recipient_kind == "signer" {
+                    resolved_signer_id = signers[k].id.clone()
+                }
+            }
+        } else {
+            let idx: i64 = 0
+            for k in 0..signers.len() {
+                if signers[k].recipient_kind == "signer" {
+                    if idx == f.signer_index {
+                        resolved_signer_id = signers[k].id.clone()
+                    }
+                    idx += 1
+                }
+            }
+        }
+        if resolved_signer_id.is_empty() {
+            fail .BadRequest { message: "Every placed field must reference a valid signer" }
+        }
+
+        let fid = if !f.id.trim().is_empty() {
+            f.id.trim()
+        } else {
+            let r = try { oath.crypto.random_token(6)? } catch { _ => fail .Internal { message: "Failed to generate field ID" } }
+            "fld_$r"
+        }
+        let page: i64 = if f.page < 1 { 1 } else { f.page }
+        let req_flag: i64 = if f.required { 1 } else { 0 }
+        let label = if f.label.trim().is_empty() { ftype.clone() } else { f.label.trim() }
+
+        let _ = try {
+            sql.exec(
+                "INSERT INTO fields(id, doc_id, signer_id, field_type, label, page, x, y, width, height, required, options_csv) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(fid),
+                    sql.text(doc_id),
+                    sql.text(resolved_signer_id),
+                    sql.text(ftype),
+                    sql.text(label),
+                    sql.int(page),
+                    sql.real(f.x),
+                    sql.real(f.y),
+                    sql.real(f.width),
+                    sql.real(f.height),
+                    sql.int(req_flag),
+                    sql.text(f.options_csv.trim()),
+                ],
+            )?
+        } catch { e => fail map_sql_err(e) }
+    }
+}
+
+/// Creates a new signature envelope (draft or sent immediately) with up to 25 signers, CC recipients, and placed fields.
+pub fn create_document(
+    req: oath.model.CreateDocumentReq,
+) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let title = req.title.trim()
+    if title.is_empty() {
+        fail .BadRequest { message: "Document title is required" }
+    }
+    if req.content_text.trim().is_empty() && req.content_data_url.trim().is_empty() {
+        fail .BadRequest { message: "Provide agreement text or upload a document file" }
+    }
+    if !is_valid_reminder_days(req.reminder_days) {
+        fail .BadRequest { message: "Reminder interval must be 0, 1, 2, 3, or 7 days" }
+    }
+
+    let signer_count: u64 = 0
+    for i in 0..req.signers.len() {
+        let s = req.signers[i]
+        if s.name.trim().is_empty() {
+            fail .BadRequest { message: "Every recipient must have a name" }
+        }
+        if s.email.trim().is_empty() {
+            fail .BadRequest { message: "Every recipient must have an email address" }
+        }
+        let kind = if s.recipient_kind.trim().is_empty() { "signer" } else { s.recipient_kind.trim() }
+        if kind != "signer" && kind != "cc" {
+            fail .BadRequest { message: "Recipient kind must be 'signer' or 'cc'" }
+        }
+        if kind == "signer" {
+            signer_count += 1
+            let vm = if s.verify_method.trim().is_empty() { "none" } else { s.verify_method.trim() }
+            if !is_valid_verify_method(vm) {
+                fail .BadRequest { message: "Verification method must be 'none', 'access_code', or 'otp'" }
+            }
+            if vm == "access_code" && s.access_code.trim().is_empty() {
+                fail .BadRequest { message: "Access code is required for ${s.name.trim()}" }
+            }
+        }
+    }
+    if signer_count == 0 {
+        fail .BadRequest { message: "At least one signer is required" }
+    }
+    if signer_count > MAX_SIGNERS {
+        fail .BadRequest { message: "Maximum of 25 signers per document" }
+    }
+
+    let id_rand = try { oath.crypto.random_token(8)? } catch { _ => fail .Internal { message: "Failed to generate ID" } }
+    let doc_id = "oath_$id_rand"
+    let created_at = now_rfc3339()
+    let deadline_days = clamp_deadline_days(req.deadline_days)
+    let expires_at = add_seconds_rfc3339(deadline_days * 86_400)
+    let status = if req.send_now { "pending" } else { "draft" }
+    let sent_at = if req.send_now { created_at.clone() } else { "" }
+    let created_by = if req.created_by.trim().is_empty() { "Document Owner" } else { req.created_by.trim() }
+    let content_sha256 = oath.crypto.document_digest(req.content_text, req.content_data_url)
+    let seq_flag: i64 = if req.sequential { 1 } else { 0 }
+    let mime = if req.mime_type.trim().is_empty() { "text/plain" } else { req.mime_type.trim() }
+    let filename = if req.filename.trim().is_empty() { "agreement.txt" } else { req.filename.trim() }
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO documents(id, title, description, filename, mime_type, content_text, content_data_url, content_sha256, status, sequential, created_by, created_at, sent_at, expires_at, reminder_days, owner_user_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(doc_id),
+                sql.text(title),
+                sql.text(req.description.trim()),
+                sql.text(filename),
+                sql.text(mime),
+                sql.text(req.content_text),
+                sql.text(req.content_data_url),
+                sql.text(content_sha256),
+                sql.text(status),
+                sql.int(seq_flag),
+                sql.text(created_by),
+                sql.text(created_at),
+                sql.text(sent_at),
+                sql.text(expires_at),
+                sql.int(req.reminder_days),
+                sql.text(req.owner_user_id.trim()),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "document.created",
+        actor: created_by.clone(),
+        detail: "Created \"$title\" as $status (sha256:${content_sha256[0..16]}..., deadline:${deadline_days}d)",
+    })?
+
+    let auto_order: i64 = 1
+    for i in 0..req.signers.len() {
+        let s = req.signers[i]
+        let sid_rand = try { oath.crypto.random_token(6)? } catch { _ => fail .Internal { message: "Failed to generate signer ID" } }
+        let tok = try { oath.crypto.random_token(16)? } catch { _ => fail .Internal { message: "Failed to generate signer token" } }
+        let tok_hash = oath.crypto.hash_token(tok)
+        let sid = "sig_$sid_rand"
+        let sname = s.name.trim()
+        let semail = s.email.trim()
+        let kind = if s.recipient_kind.trim().is_empty() { "signer" } else { s.recipient_kind.trim() }
+        let srole = if s.role.trim().is_empty() {
+            if kind == "cc" { "CC Recipient" } else { "Signer" }
+        } else {
+            s.role.trim()
+        }
+        let order_num: i64 = if kind == "cc" {
+            0
+        } else if s.sign_order > 0 {
+            s.sign_order
+        } else if req.sequential {
+            let cur = auto_order
+            auto_order += 1
+            cur
+        } else {
+            1
+        }
+        let vm = if kind == "cc" || s.verify_method.trim().is_empty() { "none" } else { s.verify_method.trim() }
+        let ac_hash = if vm == "access_code" { oath.crypto.hash_secret_code(s.access_code) } else { "" }
+        let init_status = if kind == "cc" { "cc" } else { "pending" }
+
+        let _ = try {
+            sql.exec(
+                "INSERT INTO signers(id, doc_id, name, email, role, recipient_kind, sign_order, token, token_hash, status, verify_method, access_code_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(sid),
+                    sql.text(doc_id),
+                    sql.text(sname),
+                    sql.text(semail),
+                    sql.text(srole),
+                    sql.text(kind),
+                    sql.int(order_num),
+                    sql.text(tok),
+                    sql.text(tok_hash),
+                    sql.text(init_status),
+                    sql.text(vm),
+                    sql.text(ac_hash),
+                ],
+            )?
+        } catch { e => fail map_sql_err(e) }
+
+        if kind == "cc" {
+            let _ = append_audit(AuditRecord {
+                doc_id: doc_id.clone(),
+                event_type: "cc.added",
+                actor: created_by.clone(),
+                detail: "Added CC recipient $sname <$semail>",
+            })?
+        } else {
+            let _ = append_audit(AuditRecord {
+                doc_id: doc_id.clone(),
+                event_type: "signer.added",
+                actor: created_by.clone(),
+                detail: "Added $sname <$semail> as $srole (order #$order_num, verify:$vm)",
+            })?
+        }
+    }
+
+    let inserted_signers = fetch_signers(doc_id)?
+    if req.fields.len() > 0 {
+        insert_field_rows(doc_id, inserted_signers, req.fields)?
+    }
+
+    if req.send_now {
+        let _ = append_audit(AuditRecord {
+            doc_id: doc_id.clone(),
+            event_type: "document.sent",
+            actor: created_by.clone(),
+            detail: "Sent to $signer_count signers (${req.fields.len()} fields placed)",
+        })?
+    }
+
+    get_document(doc_id)?
+}
+
+/// Replaces placed fields on a draft envelope.
+pub fn save_fields(
+    doc_id: str,
+    fields: [oath.model.FieldInput],
+) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let doc = fetch_document_row(doc_id)?
+    if doc.status != "draft" {
+        fail .Conflict { message: "Fields can only be edited while the envelope is a draft" }
+    }
+    let signers = fetch_signers(doc_id)?
+    let _ = try {
+        sql.exec("DELETE FROM fields WHERE doc_id = ?", [sql.text(doc_id)])?
+    } catch { e => fail map_sql_err(e) }
+
+    insert_field_rows(doc_id, signers, fields)?
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "fields.updated",
+        actor: doc.created_by.clone(),
+        detail: "Saved ${fields.len()} fields on draft",
+    })?
+
+    get_document(doc_id)?
+}
+
+/// Sends a draft envelope out for signature.
+pub fn send_document(doc_id: str) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let doc = fetch_document_row(doc_id)?
+    if doc.status != "draft" {
+        fail .Conflict { message: "Only draft envelopes can be sent" }
+    }
+    let signers = fetch_signers(doc_id)?
+    let fields = fetch_fields(doc_id)?
+    let active_signers: u64 = 0
+    for i in 0..signers.len() {
+        if signers[i].recipient_kind == "signer" { active_signers += 1 }
+    }
+    if active_signers == 0 {
+        fail .BadRequest { message: "Cannot send an envelope with no signers" }
+    }
+
+    let sent_at = now_rfc3339()
+    let _ = try {
+        sql.exec(
+            "UPDATE documents SET status = 'pending', sent_at = ? WHERE id = ?",
+            [sql.text(sent_at), sql.text(doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "document.sent",
+        actor: doc.created_by.clone(),
+        detail: "Sent to $active_signers signers (${fields.len()} fields placed)",
+    })?
+
+    get_document(doc_id)?
+}
+
+/// Updates deadline (3-90 days) and automatic reminder cadence (0/1/2/3/7 days) on a draft or sent envelope.
+pub fn update_settings(
+    doc_id: str,
+    req: oath.model.UpdateSettingsReq,
+) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let doc = expire_if_needed(fetch_document_row(doc_id)?)?
+    if doc.status != "draft" && doc.status != "pending" {
+        fail .Conflict { message: "Cannot change deadline or reminders on a ${doc.status} envelope" }
+    }
+    if !is_valid_reminder_days(req.reminder_days) {
+        fail .BadRequest { message: "Reminder interval must be 0, 1, 2, 3, or 7 days" }
+    }
+    let days = clamp_deadline_days(req.deadline_days)
+    let new_expires = add_seconds_rfc3339(days * 86_400)
+
+    let _ = try {
+        sql.exec(
+            "UPDATE documents SET expires_at = ?, reminder_days = ? WHERE id = ?",
+            [sql.text(new_expires), sql.int(req.reminder_days), sql.text(doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "document.settings_updated",
+        actor: doc.created_by.clone(),
+        detail: "Updated deadline to ${days}d ($new_expires), reminders every ${req.reminder_days}d",
+    })?
+
+    get_document(doc_id)?
+}
+
+/// Sends a manual reminder to all pending signers on a sent envelope.
+pub fn send_reminder(doc_id: str) -> oath.model.ReminderResponse needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let doc = expire_if_needed(fetch_document_row(doc_id)?)?
+    if doc.status != "pending" {
+        fail .Conflict { message: "Reminders can only be sent for envelopes awaiting signature" }
+    }
+    let signers = fetch_signers(doc_id)?
+    let count: i64 = 0
+    for i in 0..signers.len() {
+        let s = signers[i]
+        if s.recipient_kind == "signer" && (s.status == "pending" || s.status == "viewed") {
+            count += 1
+        }
+    }
+    let reminded_at = now_rfc3339()
+    let _ = try {
+        sql.exec(
+            "UPDATE documents SET last_reminded_at = ? WHERE id = ?",
+            [sql.text(reminded_at), sql.text(doc_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "reminder.sent",
+        actor: doc.created_by.clone(),
+        detail: "Sent signing reminder to $count pending signer(s)",
+    })?
+
+    oath.model.ReminderResponse {
+        doc_id: doc_id.clone(),
+        reminded_count: count,
+        reminded_at,
+        message: "Reminder recorded for $count pending signer(s)",
+    }
+}
+
+/// Corrects a pending signer's name/email after sending and rotates their signing token (invalidating the old link).
+pub fn correct_signer(
+    doc_id: str,
+    signer_id: str,
+    req: oath.model.CorrectSignerReq,
+) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let new_name = req.name.trim()
+    let new_email = req.email.trim()
+    if new_name.is_empty() || new_email.is_empty() {
+        fail .BadRequest { message: "Updated signer name and email are required" }
+    }
+    let doc = expire_if_needed(fetch_document_row(doc_id)?)?
+    if doc.status != "draft" && doc.status != "pending" {
+        fail .Conflict { message: "Cannot modify signers on a ${doc.status} envelope" }
+    }
+    let signers = fetch_signers(doc_id)?
+    let found = false
+    let old_email = ""
+    for i in 0..signers.len() {
+        if signers[i].id == signer_id {
+            if signers[i].status == "signed" {
+                fail .Conflict { message: "Cannot change a signer who has already signed" }
+            }
+            old_email = signers[i].email.clone()
+            found = true
+        }
+    }
+    if !found {
+        fail .NotFound { message: "Signer not found on this envelope" }
+    }
+
+    let new_tok = try { oath.crypto.random_token(16)? } catch { _ => fail .Internal { message: "Failed to rotate token" } }
+    let new_tok_hash = oath.crypto.hash_token(new_tok)
+
+    let _ = try {
+        sql.exec(
+            "UPDATE signers SET name = ?, email = ?, token = ?, token_hash = ?, status = CASE WHEN recipient_kind = 'cc' THEN 'cc' ELSE 'pending' END, verified_at = '', otp_code_hash = '', otp_expires_at = '' WHERE id = ? AND doc_id = ?",
+            [
+                sql.text(new_name),
+                sql.text(new_email),
+                sql.text(new_tok),
+                sql.text(new_tok_hash),
+                sql.text(signer_id),
+                sql.text(doc_id),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "signer.corrected",
+        actor: doc.created_by.clone(),
+        detail: "Replaced $old_email with $new_name <$new_email>; rotated signing link",
+    })?
+
+    get_document(doc_id)?
+}
+
+/// Copies an existing envelope (document, signers/CC, and placed fields with cleared values) into a new draft.
+pub fn copy_to_draft(doc_id: str) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let orig = fetch_document_row(doc_id)?
+    let orig_signers = fetch_signers(doc_id)?
+    let orig_fields = fetch_fields(doc_id)?
+
+    let new_signers: Vec<oath.model.CreateSignerInput> = []
+    let signer_idx_by_id: Map<str, i64> = Map.new()
+    let s_idx: i64 = 0
+    for i in 0..orig_signers.len() {
+        let s = orig_signers[i]
+        if s.recipient_kind == "signer" {
+            signer_idx_by_id.insert(s.id.clone(), s_idx)
+            s_idx += 1
+        }
+        new_signers.push(oath.model.CreateSignerInput {
+            name: s.name.clone(),
+            email: s.email.clone(),
+            role: s.role.clone(),
+            recipient_kind: s.recipient_kind.clone(),
+            sign_order: s.sign_order,
+            verify_method: if s.verify_method == "otp" { "otp" } else { "none" },
+            access_code: "",
+        })
+    }
+
+    let new_fields: Vec<oath.model.FieldInput> = []
+    for i in 0..orig_fields.len() {
+        let f = orig_fields[i]
+        let idx = signer_idx_by_id.lookup(f.signer_id) ?? 0
+        new_fields.push(oath.model.FieldInput {
+            signer_index: idx,
+            field_type: f.field_type.clone(),
+            label: f.label.clone(),
+            page: f.page,
+            x: f.x,
+            y: f.y,
+            width: f.width,
+            height: f.height,
+            required: f.required != 0,
+            options_csv: f.options_csv.clone(),
+        })
+    }
+
+    create_document(oath.model.CreateDocumentReq {
+        title: "${orig.title} (Copy)",
+        description: orig.description.clone(),
+        filename: orig.filename.clone(),
+        mime_type: orig.mime_type.clone(),
+        content_text: orig.content_text.clone(),
+        content_data_url: orig.content_data_url.clone(),
+        created_by: orig.created_by.clone(),
+        sequential: orig.sequential != 0,
+        send_now: false,
+        deadline_days: 30,
+        reminder_days: orig.reminder_days,
+        signers: new_signers,
+        fields: new_fields,
+    })?
+}
+
+/// Schedules a finished envelope for deletion in 14 days (cancelable by admin).
+pub fn schedule_delete(doc_id: str) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let doc = fetch_document_row(doc_id)?
+    if doc.status == "draft" {
+        let _ = try { sql.exec("DELETE FROM documents WHERE id = ?", [sql.text(doc_id)])? } catch { e => fail map_sql_err(e) }
+        fail .NotFound { message: "Draft deleted" }
+    }
+    let delete_at = add_seconds_rfc3339(14 * 86_400)
+    let _ = try {
+        sql.exec("UPDATE documents SET delete_scheduled_at = ? WHERE id = ?", [sql.text(delete_at), sql.text(doc_id)])?
+    } catch { e => fail map_sql_err(e) }
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "document.delete_scheduled",
+        actor: doc.created_by.clone(),
+        detail: "Scheduled for deletion on $delete_at (14-day grace period)",
+    })?
+    get_document(doc_id)?
+}
+
+/// Cancels a scheduled 14-day deletion.
+pub fn cancel_delete(doc_id: str) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let doc = fetch_document_row(doc_id)?
+    let _ = try {
+        sql.exec("UPDATE documents SET delete_scheduled_at = '' WHERE id = ?", [sql.text(doc_id)])?
+    } catch { e => fail map_sql_err(e) }
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "document.delete_cancelled",
+        actor: doc.created_by.clone(),
+        detail: "Scheduled deletion cancelled",
+    })?
+    get_document(doc_id)?
+}
+
+/// Lists all documents ordered newest first, auto-expiring overdue pending envelopes.
+pub fn list_documents() -> Vec<oath.model.DocumentSummary> needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    list_documents_scoped("", "all")?
+}
+
+/// Lists documents with Mine / Everyone's scoping; drafts stay private to their owner.
+pub fn list_documents_scoped(
+    viewer_user_id: str,
+    scope: str,
+) -> Vec<oath.model.DocumentSummary> needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let docs = try {
+        sql.query_as<oath.model.DocumentRow>(
+            "SELECT id, title, description, filename, mime_type, content_text, content_data_url, content_sha256, status, sequential, created_by, created_at, sent_at, expires_at, reminder_days, last_reminded_at, completed_at, delete_scheduled_at, seal_hash, owner_user_id FROM documents ORDER BY created_at DESC",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let out: Vec<oath.model.DocumentSummary> = []
+    for i in 0..docs.len() {
+        let d = expire_if_needed(docs[i])?
+        if !viewer_user_id.is_empty() {
+            if d.status == "draft" && !d.owner_user_id.is_empty() && d.owner_user_id != viewer_user_id {
+                continue
+            }
+            if scope == "mine" && d.owner_user_id != viewer_user_id {
+                continue
+            }
+        }
+        let signers = fetch_signers(d.id)?
+        let fields = fetch_fields(d.id)?
+        let signed_count: i64 = 0
+        let total_signers: i64 = 0
+        let cc_count: i64 = 0
+        let next_name = ""
+        let next_token = ""
+        for j in 0..signers.len() {
+            let s = signers[j]
+            if s.recipient_kind == "cc" {
+                cc_count += 1
+            } else {
+                total_signers += 1
+                if s.status == "signed" {
+                    signed_count += 1
+                } else if next_name.is_empty() && (s.status == "pending" || s.status == "viewed") {
+                    next_name = s.name.clone()
+                    next_token = s.token.clone()
+                }
+            }
+        }
+        out.push(oath.model.DocumentSummary {
+            id: d.id.clone(),
+            title: d.title.clone(),
+            description: d.description.clone(),
+            filename: d.filename.clone(),
+            mime_type: d.mime_type.clone(),
+            content_sha256: d.content_sha256.clone(),
+            status: d.status.clone(),
+            sequential: d.sequential != 0,
+            created_by: d.created_by.clone(),
+            created_at: d.created_at.clone(),
+            expires_at: d.expires_at.clone(),
+            reminder_days: d.reminder_days,
+            completed_at: d.completed_at.clone(),
+            delete_scheduled_at: d.delete_scheduled_at.clone(),
+            seal_hash: d.seal_hash.clone(),
+            signed_count,
+            total_signers,
+            cc_count,
+            field_count: fields.len().to_i64(),
+            next_signer_name: next_name,
+            next_signer_token: next_token,
+            owner_user_id: d.owner_user_id.clone(),
+        })
+    }
+    out
+}
+
+/// Loads full document details, signers, fields, audit trail, and live integrity verification.
+pub fn get_document(doc_id: str) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let doc = expire_if_needed(fetch_document_row(doc_id)?)?
+    let signers = fetch_signers(doc_id)?
+    let fields = fetch_fields(doc_id)?
+    let audit = fetch_audit(doc_id)?
+    let (chain_ok, seal_ok, note) = check_integrity(doc, signers, fields, audit)
+    oath.model.DocumentDetail {
+        document: doc,
+        signers,
+        fields,
+        audit,
+        integrity_ok: chain_ok && seal_ok,
+        integrity_note: note,
+    }
+}
+
+priv fn fetch_signer_by_token(token: str) -> oath.model.SignerRow needs { sql.Db } fails { oath.model.OathError } {
+    let tok_hash = oath.crypto.hash_token(token)
+    let opt = try {
+        sql.query_opt<oath.model.SignerRow>(
+            "SELECT id, doc_id, name, email, role, recipient_kind, sign_order, token, token_hash, status, verify_method, verified_at, signature_kind, signature_data, signature_font, signer_ip, user_agent, signed_at, declined_reason, consent_text, signature_meaning FROM signers WHERE token_hash = ?",
+            [sql.text(tok_hash)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(signer) = opt else { fail .NotFound { message: "Signing link not found or revoked" } }
+    signer
+}
+
+priv fn fetch_signer_auth(signer_id: str) -> SignerAuthRow needs { sql.Db } fails { oath.model.OathError } {
+    let opt = try {
+        sql.query_opt<SignerAuthRow>(
+            "SELECT id, access_code_hash, otp_code_hash, otp_expires_at FROM signers WHERE id = ?",
+            [sql.text(signer_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(row) = opt else { fail .NotFound { message: "Signer not found" } }
+    row
+}
+
+priv fn build_signing_view(
+    move doc: oath.model.DocumentRow,
+    move signer: oath.model.SignerRow,
+    all_signers: [oath.model.SignerRow],
+    all_fields: [oath.model.FieldRow],
+    audit: [oath.model.AuditRow],
+) -> oath.model.SigningView {
+    let participants: Vec<oath.model.PublicSigner> = []
+    let waiting_on = ""
+    for i in 0..all_signers.len() {
+        let s = all_signers[i]
+        if s.recipient_kind == "signer"
+            && signer.recipient_kind == "signer"
+            && s.sign_order < signer.sign_order
+            && s.status != "signed"
+            && waiting_on.is_empty()
+        {
+            waiting_on = s.name.clone()
+        }
+        participants.push(oath.model.PublicSigner {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            email: s.email.clone(),
+            role: s.role.clone(),
+            recipient_kind: s.recipient_kind.clone(),
+            sign_order: s.sign_order,
+            status: s.status.clone(),
+            verify_method: s.verify_method.clone(),
+            verified_at: s.verified_at.clone(),
+            signature_kind: s.signature_kind.clone(),
+            signed_at: s.signed_at.clone(),
+            is_current: s.id == signer.id,
+        })
+    }
+
+    let verification_required = signer.recipient_kind == "signer"
+        && signer.verify_method != "none"
+        && signer.verified_at.is_empty()
+        && doc.status == "pending"
+        && signer.status != "signed"
+
+    let can_sign = doc.status == "pending"
+        && signer.recipient_kind == "signer"
+        && (signer.status == "pending" || signer.status == "viewed")
+        && waiting_on.is_empty()
+        && !verification_required
+
+    let (chain_ok, seal_ok, _) = check_integrity(doc, all_signers, all_fields, audit)
+
+    let visible_doc = if verification_required {
+        oath.model.DocumentRow {
+            content_text: "",
+            content_data_url: "",
+            ..doc
+        }
+    } else {
+        doc
+    }
+
+    let visible_fields: Vec<oath.model.FieldRow> = []
+    if !verification_required {
+        for i in 0..all_fields.len() {
+            let f = all_fields[i]
+            // Show current signer's fields plus any already-filled fields from earlier signers.
+            if f.signer_id == signer.id || !f.filled_at.is_empty() {
+                visible_fields.push(f.clone())
+            }
+        }
+    }
+
+    oath.model.SigningView {
+        document: visible_doc,
+        verify_method: signer.verify_method.clone(),
+        signer,
+        participants,
+        fields: visible_fields,
+        can_sign,
+        waiting_on,
+        verification_required,
+        integrity_ok: chain_ok && seal_ok,
+    }
+}
+
+/// Fetches the signing view for a signer token and records first-view audit evidence.
+pub fn get_signing_view(
+    token: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.SigningView needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let signer = fetch_signer_by_token(token)?
+    let doc = expire_if_needed(fetch_document_row(signer.doc_id)?)?
+
+    if doc.status == "pending" && signer.recipient_kind == "signer" && signer.status == "pending" {
+        let _ = try {
+            sql.exec(
+                "UPDATE signers SET status = 'viewed' WHERE id = ? AND status = 'pending'",
+                [sql.text(signer.id)],
+            )?
+        } catch { e => fail map_sql_err(e) }
+        let _ = append_audit(AuditRecord {
+            doc_id: doc.id.clone(),
+            event_type: "document.viewed",
+            actor: "${signer.name} <${signer.email}>",
+            detail: "Opened signing link from ${client.ip} (${client.user_agent})",
+        })?
+        signer = fetch_signer_by_token(token)?
+    }
+
+    let all_signers = fetch_signers(doc.id)?
+    let all_fields = fetch_fields(doc.id)?
+    let audit = fetch_audit(doc.id)?
+    build_signing_view(move doc, move signer, all_signers, all_fields, audit)
+}
+
+/// Issues a 6-digit one-time verification code for an OTP-protected signer.
+pub fn request_otp(
+    token: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.OtpChallengeResponse needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let signer = fetch_signer_by_token(token)?
+    let doc = expire_if_needed(fetch_document_row(signer.doc_id)?)?
+    if doc.status != "pending" {
+        fail .Conflict { message: "Document is no longer open for signing" }
+    }
+    if signer.verify_method != "otp" {
+        fail .BadRequest { message: "One-time code verification is not enabled for this signer" }
+    }
+    let code = try { oath.crypto.random_otp_6()? } catch { _ => fail .Internal { message: "Failed to generate OTP" } }
+    let code_hash = oath.crypto.hash_secret_code(code)
+    let expires_at = add_seconds_rfc3339(15 * 60)
+
+    let _ = try {
+        sql.exec(
+            "UPDATE signers SET otp_code_hash = ?, otp_expires_at = ? WHERE id = ?",
+            [sql.text(code_hash), sql.text(expires_at), sql.text(signer.id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc.id.clone(),
+        event_type: "signer.otp_issued",
+        actor: "${signer.name} <${signer.email}>",
+        detail: "Issued 6-digit one-time verification code (ip:${client.ip})",
+    })?
+
+    oath.model.OtpChallengeResponse {
+        sent: true,
+        destination: signer.email,
+        expires_at,
+        preview_code: code,
+        message: "One-time verification code generated (local preview mode)",
+    }
+}
+
+/// Verifies a signer's access code or one-time code and unlocks the agreement.
+pub fn verify_signer_code(
+    token: str,
+    code: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.SigningView needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let signer = fetch_signer_by_token(token)?
+    let doc = expire_if_needed(fetch_document_row(signer.doc_id)?)?
+    if doc.status != "pending" {
+        fail .Conflict { message: "Document is no longer open for signing" }
+    }
+    let auth = fetch_signer_auth(signer.id)?
+    let submitted_hash = oath.crypto.hash_secret_code(code)
+
+    if signer.verify_method == "access_code" {
+        if auth.access_code_hash.is_empty() || submitted_hash != auth.access_code_hash {
+            fail .Unauthorized { message: "Incorrect access code" }
+        }
+    } else if signer.verify_method == "otp" {
+        if auth.otp_code_hash.is_empty() {
+            fail .Unauthorized { message: "Request a one-time code first" }
+        }
+        if is_past_rfc3339(auth.otp_expires_at) {
+            fail .Unauthorized { message: "One-time code has expired; request a new code" }
+        }
+        if submitted_hash != auth.otp_code_hash {
+            fail .Unauthorized { message: "Incorrect one-time verification code" }
+        }
+    } else {
+        return get_signing_view(token, client)?
+    }
+
+    let verified_at = now_rfc3339()
+    let _ = try {
+        sql.exec(
+            "UPDATE signers SET verified_at = ?, otp_code_hash = '' WHERE id = ?",
+            [sql.text(verified_at), sql.text(signer.id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc.id.clone(),
+        event_type: "signer.verified",
+        actor: "${signer.name} <${signer.email}>",
+        detail: "Verified identity via ${signer.verify_method} (ip:${client.ip})",
+    })?
+
+    get_signing_view(token, client)?
+}
+
+/// Records a signer's field values and electronic signature, appends audit proof, and seals the document if complete.
+pub fn submit_signature(
+    token: str,
+    req: oath.model.SubmitSignatureReq,
+    client: oath.model.ClientMeta,
+) -> oath.model.SigningView needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    if !req.consent_accepted {
+        fail .BadRequest { message: "You must accept the electronic signature consent statement" }
+    }
+
+    let signer = fetch_signer_by_token(token)?
+    let doc = expire_if_needed(fetch_document_row(signer.doc_id)?)?
+
+    if signer.recipient_kind != "signer" {
+        fail .BadRequest { message: "CC recipients cannot sign" }
+    }
+    if doc.status != "pending" {
+        fail .Conflict { message: "Document is no longer open for signing (status: ${doc.status})" }
+    }
+    if signer.status == "signed" {
+        fail .Conflict { message: "This signer has already signed the document" }
+    }
+    if signer.status == "declined" {
+        fail .Conflict { message: "This signer has already declined the document" }
+    }
+    if signer.verify_method != "none" && signer.verified_at.is_empty() {
+        fail .Unauthorized { message: "Complete identity verification (${signer.verify_method}) before signing" }
+    }
+
+    let all_signers = fetch_signers(doc.id)?
+    for i in 0..all_signers.len() {
+        let other = all_signers[i]
+        if other.recipient_kind == "signer" && other.sign_order < signer.sign_order && other.status != "signed" {
+            fail .Conflict { message: "Waiting for ${other.name} to sign first" }
+        }
+    }
+
+    let all_fields = fetch_fields(doc.id)?
+    let signer_fields: Vec<oath.model.FieldRow> = []
+    for i in 0..all_fields.len() {
+        if all_fields[i].signer_id == signer.id {
+            signer_fields.push(all_fields[i].clone())
+        }
+    }
+
+    // Map submitted field values by field_id
+    let submitted_val: Map<str, str> = Map.new()
+    let submitted_meta: Map<str, str> = Map.new()
+    for i in 0..req.field_values.len() {
+        let fv = req.field_values[i]
+        submitted_val.insert(fv.field_id.clone(), fv.value.clone())
+        submitted_meta.insert(fv.field_id.clone(), fv.value_meta.clone())
+    }
+
+    // Validate every field belonging to this signer
+    let primary_sig_data = req.signature_data.clone()
+    let primary_sig_kind = req.signature_kind.trim()
+    let primary_sig_font = if req.signature_font.trim().is_empty() { "serif" } else { req.signature_font.trim() }
+
+    for i in 0..signer_fields.len() {
+        let f = signer_fields[i]
+        let v = (submitted_val.lookup(f.id) ?? "").trim()
+        if f.required != 0 {
+            if f.field_type == "checkbox" {
+                if v != "true" {
+                    fail .BadRequest { message: "Required checkbox '${f.label}' must be checked" }
+                }
+            } else if v.is_empty() {
+                fail .BadRequest { message: "Required field '${f.label}' must be completed" }
+            }
+        }
+        if f.field_type == "number" && !v.is_empty() {
+            let parsed = (try std.num.parse_f64(v)).ok()
+            if parsed is .None {
+                fail .BadRequest { message: "Field '${f.label}' must be a valid number" }
+            }
+        }
+        if f.field_type == "signature" && !v.is_empty() && primary_sig_data.trim().is_empty() {
+            primary_sig_data = v.clone()
+            let meta = submitted_meta.lookup(f.id) ?? ""
+            if v.starts_with("data:image/png;base64,") {
+                primary_sig_kind = "draw"
+            } else {
+                primary_sig_kind = "type"
+                if !meta.is_empty() { primary_sig_font = meta }
+            }
+        }
+    }
+
+    if signer_fields.len() == 0 {
+        if primary_sig_kind != "draw" && primary_sig_kind != "type" {
+            fail .BadRequest { message: "Signature kind must be 'draw' or 'type'" }
+        }
+        if primary_sig_data.trim().is_empty() {
+            fail .BadRequest { message: "Signature data cannot be empty" }
+        }
+    } else if primary_sig_data.trim().is_empty() {
+        primary_sig_kind = "type"
+        primary_sig_data = signer.name.clone()
+    }
+
+    let signed_at = now_rfc3339()
+    let consent = if req.consent_text.trim().is_empty() {
+        "I agree to be legally bound by this electronic signature."
+    } else {
+        req.consent_text.trim()
+    }
+
+    // Persist field values
+    for i in 0..signer_fields.len() {
+        let f = signer_fields[i]
+        let v = submitted_val.lookup(f.id) ?? ""
+        let m = submitted_meta.lookup(f.id) ?? ""
+        if !v.is_empty() {
+            let _ = try {
+                sql.exec(
+                    "UPDATE fields SET value = ?, value_meta = ?, filled_at = ? WHERE id = ?",
+                    [sql.text(v), sql.text(m), sql.text(signed_at), sql.text(f.id)],
+                )?
+            } catch { e => fail map_sql_err(e) }
+        }
+    }
+
+    let meaning = req.signature_meaning.trim()
+    let _ = try {
+        sql.exec(
+            "UPDATE signers SET status = 'signed', signature_kind = ?, signature_data = ?, signature_font = ?, signer_ip = ?, user_agent = ?, signed_at = ?, consent_text = ?, signature_meaning = ? WHERE id = ?",
+            [
+                sql.text(primary_sig_kind),
+                sql.text(primary_sig_data),
+                sql.text(primary_sig_font),
+                sql.text(client.ip),
+                sql.text(client.user_agent),
+                sql.text(signed_at),
+                sql.text(consent),
+                sql.text(meaning),
+                sql.text(signer.id),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let sig_digest = oath.crypto.sha256_str(primary_sig_data)
+    let meaning_note = if meaning.is_empty() { "" } else { ", meaning:$meaning" }
+    let _ = append_audit(AuditRecord {
+        doc_id: doc.id.clone(),
+        event_type: "signer.signed",
+        actor: "${signer.name} <${signer.email}>",
+        detail: "Signed via $primary_sig_kind (${signer_fields.len()} fields, sig_sha256:${sig_digest[0..16]}..., ip:${client.ip}$meaning_note)",
+    })?
+
+    let updated_signers = fetch_signers(doc.id)?
+    let updated_fields = fetch_fields(doc.id)?
+    let all_done = true
+    let cc_count: u64 = 0
+    for i in 0..updated_signers.len() {
+        let u = updated_signers[i]
+        if u.recipient_kind == "cc" {
+            cc_count += 1
+        } else if u.status != "signed" {
+            all_done = false
+        }
+    }
+
+    if all_done {
+        let summary = build_signer_summary(updated_signers, updated_fields)
+        let seal_hash = oath.crypto.seal_digest(doc.id, doc.content_sha256, summary)
+        let completed_at = now_rfc3339()
+        let _ = try {
+            sql.exec(
+                "UPDATE documents SET status = 'completed', completed_at = ?, seal_hash = ? WHERE id = ?",
+                [sql.text(completed_at), sql.text(seal_hash), sql.text(doc.id)],
+            )?
+        } catch { e => fail map_sql_err(e) }
+        let _ = append_audit(AuditRecord {
+            doc_id: doc.id.clone(),
+            event_type: "document.completed",
+            actor: "Oath Notary",
+            detail: "All signers completed (cc:$cc_count notified). Seal: $seal_hash",
+        })?
+    }
+
+    let final_doc = fetch_document_row(doc.id)?
+    let final_signer = fetch_signer_by_token(token)?
+    let final_audit = fetch_audit(doc.id)?
+    build_signing_view(move final_doc, move final_signer, updated_signers, updated_fields, final_audit)
+}
+
+/// Declines a document on behalf of a signer and marks the envelope declined.
+pub fn decline_signature(
+    token: str,
+    reason: str,
+    client: oath.model.ClientMeta,
+) -> oath.model.SigningView needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let signer = fetch_signer_by_token(token)?
+    let doc = expire_if_needed(fetch_document_row(signer.doc_id)?)?
+
+    if doc.status != "pending" {
+        fail .Conflict { message: "Document is no longer open (status: ${doc.status})" }
+    }
+    if signer.status == "signed" {
+        fail .Conflict { message: "Cannot decline after signing" }
+    }
+
+    let clean_reason = if reason.trim().is_empty() { "No reason provided" } else { reason.trim() }
+    let _ = try {
+        sql.exec(
+            "UPDATE signers SET status = 'declined', declined_reason = ?, signer_ip = ?, user_agent = ? WHERE id = ?",
+            [sql.text(clean_reason), sql.text(client.ip), sql.text(client.user_agent), sql.text(signer.id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = try {
+        sql.exec("UPDATE documents SET status = 'declined' WHERE id = ?", [sql.text(doc.id)])?
+    } catch { e => fail map_sql_err(e) }
+
+    let _ = append_audit(AuditRecord {
+        doc_id: doc.id.clone(),
+        event_type: "signer.declined",
+        actor: "${signer.name} <${signer.email}>",
+        detail: "Declined signing: $clean_reason (ip:${client.ip})",
+    })?
+
+    let final_doc = fetch_document_row(doc.id)?
+    let final_signer = fetch_signer_by_token(token)?
+    let all_signers = fetch_signers(doc.id)?
+    let all_fields = fetch_fields(doc.id)?
+    let audit = fetch_audit(doc.id)?
+    build_signing_view(move final_doc, move final_signer, all_signers, all_fields, audit)
+}
+
+/// Voids a draft or pending document envelope.
+pub fn void_document(
+    doc_id: str,
+    actor: str,
+) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock } fails { oath.model.OathError } {
+    let doc = fetch_document_row(doc_id)?
+    if doc.status == "completed" {
+        fail .Conflict { message: "Completed documents cannot be voided" }
+    }
+    if doc.status == "voided" {
+        return get_document(doc_id)?
+    }
+
+    let _ = try {
+        sql.exec("UPDATE documents SET status = 'voided' WHERE id = ?", [sql.text(doc_id)])?
+    } catch { e => fail map_sql_err(e) }
+
+    let who = if actor.trim().is_empty() { doc.created_by.clone() } else { actor.trim() }
+    let _ = append_audit(AuditRecord {
+        doc_id: doc_id.clone(),
+        event_type: "document.voided",
+        actor: who,
+        detail: "Envelope voided by owner",
+    })?
+    get_document(doc_id)?
+}
+
+/// Independently verifies the audit hash chain, completion seal, and optional uploaded content digest.
+pub fn verify_document(
+    doc_id: str,
+    check_text: str,
+    check_data_url: str,
+) -> oath.model.VerifyResult needs { sql.Db } fails { oath.model.OathError } {
+    let doc = fetch_document_row(doc_id)?
+    let signers = fetch_signers(doc_id)?
+    let fields = fetch_fields(doc_id)?
+    let audit = fetch_audit(doc_id)?
+    let (chain_valid, seal_valid, note) = check_integrity(doc, signers, fields, audit)
+
+    let has_content = !check_text.is_empty() || !check_data_url.is_empty()
+    let actual_sha256 = if has_content {
+        oath.crypto.document_digest(check_text, check_data_url)
+    } else {
+        doc.content_sha256.clone()
+    }
+    let content_matches = actual_sha256 == doc.content_sha256
+
+    let msg = if !chain_valid || !seal_valid {
+        note
+    } else if has_content && !content_matches {
+        "Audit chain is valid, but supplied content SHA-256 does NOT match the signed document"
+    } else if has_content {
+        "Verified: supplied document matches SHA-256 fingerprint and audit chain is intact"
+    } else {
+        note
+    }
+
+    oath.model.VerifyResult {
+        doc_id: doc.id,
+        chain_valid,
+        seal_valid,
+        content_checked: has_content,
+        content_matches,
+        event_count: audit.len().to_i64(),
+        expected_sha256: doc.content_sha256,
+        actual_sha256,
+        seal_hash: doc.seal_hash,
+        message: msg,
+    }
+}
+
+/// Public zero-upload verification by client-computed SHA-256 fingerprint or completion seal hash.
+pub fn public_verify_by_hash(raw_hash: str) -> oath.model.PublicVerifyMatch needs { sql.Db } fails { oath.model.OathError } {
+    let needle = raw_hash.trim()
+    if needle.len() < 16 {
+        fail .BadRequest { message: "Provide a valid SHA-256 fingerprint (64 hex characters)" }
+    }
+    let opt = try {
+        sql.query_opt<oath.model.DocumentRow>(
+            "SELECT id, title, description, filename, mime_type, content_text, content_data_url, content_sha256, status, sequential, created_by, created_at, sent_at, expires_at, reminder_days, last_reminded_at, completed_at, delete_scheduled_at, seal_hash, owner_user_id FROM documents WHERE content_sha256 = ? OR seal_hash = ? LIMIT 1",
+            [sql.text(needle), sql.text(needle)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let .Some(doc) = opt else {
+        return oath.model.PublicVerifyMatch {
+            found: false,
+            match_kind: "none",
+            doc_id: "",
+            title: "",
+            filename: "",
+            status: "",
+            created_by: "",
+            created_at: "",
+            completed_at: "",
+            content_sha256: "",
+            seal_hash: "",
+            chain_valid: false,
+            seal_valid: false,
+            event_count: 0,
+            signers: [],
+            message: "No matching document or completion seal found for this SHA-256 fingerprint.",
+        }
+    }
+
+    let signers = fetch_signers(doc.id)?
+    let fields = fetch_fields(doc.id)?
+    let audit = fetch_audit(doc.id)?
+    let (chain_valid, seal_valid, note) = check_integrity(doc, signers, fields, audit)
+
+    let pub_signers: Vec<oath.model.PublicSigner> = []
+    for i in 0..signers.len() {
+        let s = signers[i]
+        pub_signers.push(oath.model.PublicSigner {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            email: s.email.clone(),
+            role: s.role.clone(),
+            recipient_kind: s.recipient_kind.clone(),
+            sign_order: s.sign_order,
+            status: s.status.clone(),
+            verify_method: s.verify_method.clone(),
+            verified_at: s.verified_at.clone(),
+            signature_kind: s.signature_kind.clone(),
+            signed_at: s.signed_at.clone(),
+            is_current: false,
+        })
+    }
+
+    let match_kind = if !doc.seal_hash.is_empty() && doc.seal_hash == needle { "seal_hash" } else { "content_sha256" }
+
+    oath.model.PublicVerifyMatch {
+        found: true,
+        match_kind,
+        doc_id: doc.id,
+        title: doc.title,
+        filename: doc.filename,
+        status: doc.status,
+        created_by: doc.created_by,
+        created_at: doc.created_at,
+        completed_at: doc.completed_at,
+        content_sha256: doc.content_sha256,
+        seal_hash: doc.seal_hash,
+        chain_valid,
+        seal_valid,
+        event_count: audit.len().to_i64(),
+        signers: pub_signers,
+        message: note,
+    }
+}
+
+priv fn push_csv_cell(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else if b == '\r' || b == '\n' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Exports the full hash-chained audit trail of an envelope as RFC 4180 CSV.
+pub fn export_audit_csv(doc_id: str) -> str needs { sql.Db } fails { oath.model.OathError } {
+    let _ = fetch_document_row(doc_id)?
+    let audit = fetch_audit(doc_id)?
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("seq,timestamp_utc,event_type,actor,detail,prev_hash,event_hash\n")
+    for i in 0..audit.len() {
+        let ev = audit[i]
+        out.push_i64(ev.seq)
+        out.push_byte(',')
+        push_csv_cell(mut out, ev.created_at)
+        out.push_byte(',')
+        push_csv_cell(mut out, ev.event_type)
+        out.push_byte(',')
+        push_csv_cell(mut out, ev.actor)
+        out.push_byte(',')
+        push_csv_cell(mut out, ev.detail)
+        out.push_byte(',')
+        push_csv_cell(mut out, ev.prev_hash)
+        out.push_byte(',')
+        push_csv_cell(mut out, ev.event_hash)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}

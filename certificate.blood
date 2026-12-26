@@ -1,0 +1,243 @@
+namespace oath.certificate
+
+/// Escapes HTML special characters so untrusted values render safely.
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn font_family_for(font_key: str) -> str {
+    if font_key == "italic" {
+        "'Snell Roundhand', 'Brush Script MT', 'Segoe Script', Georgia, serif"
+    } else if font_key == "mono" {
+        "'SF Mono', ui-monospace, Menlo, monospace"
+    } else {
+        "'Baskerville', 'Palatino Linotype', 'Book Antiqua', Georgia, serif"
+    }
+}
+
+priv fn verify_label(method: str, verified_at: str) -> str {
+    if method == "access_code" {
+        if verified_at.is_empty() { "Access code (pending)" } else { "Access code verified ($verified_at)" }
+    } else if method == "otp" {
+        if verified_at.is_empty() { "One-time code (pending)" } else { "One-time code verified ($verified_at)" }
+    } else {
+        "Unique signing link"
+    }
+}
+
+/// Renders a standalone, printable Certificate of Completion and Audit Trail HTML page with org branding.
+pub fn render_certificate(detail: oath.model.DocumentDetail, branding: oath.model.BrandingConfig) -> str {
+    let doc = detail.document
+    let org_name = escape_html(if branding.org_name.trim().is_empty() { "Oath" } else { branding.org_name.trim() })
+    let brand_color = escape_html(if branding.brand_color.trim().is_empty() { "#DC2626" } else { branding.brand_color.trim() })
+    let support_email = escape_html(branding.support_email.trim())
+    let title = escape_html(doc.title)
+    let desc = escape_html(doc.description)
+    let doc_id = escape_html(doc.id)
+    let filename = escape_html(doc.filename)
+    let owner = escape_html(doc.created_by)
+    let created_at = escape_html(doc.created_at)
+    let completed_at = if doc.completed_at.is_empty() { "In progress" } else { escape_html(doc.completed_at) }
+    let status_upper = escape_html(doc.status)
+    let sha = escape_html(doc.content_sha256)
+    let seal = if doc.seal_hash.is_empty() { "Pending final signatures" } else { escape_html(doc.seal_hash) }
+    let note = escape_html(detail.integrity_note)
+    let badge_cls = if detail.integrity_ok { "badge-ok" } else { "badge-bad" }
+    let badge_label = if detail.integrity_ok { "CRYPTOGRAPHICALLY VERIFIED" } else { "INTEGRITY WARNING" }
+
+    let signers_html = std.bytes.Bytes.new()
+    let cc_html = std.bytes.Bytes.new()
+    let cc_count: u64 = 0
+    for i in 0..detail.signers.len() {
+        let s = detail.signers[i]
+        let sname = escape_html(s.name)
+        let semail = escape_html(s.email)
+        let srole = escape_html(s.role)
+        if s.recipient_kind == "cc" {
+            cc_count += 1
+            cc_html.push_str("<div class=\"cc-chip\"><strong>$sname</strong> &lt;$semail&gt; &middot; $srole</div>")
+            continue
+        }
+
+        let sstatus = escape_html(s.status)
+        let ssigned = if s.signed_at.is_empty() { "Not yet signed" } else { escape_html(s.signed_at) }
+        let sip = if s.signer_ip.is_empty() { "—" } else { escape_html(s.signer_ip) }
+        let sconsent = escape_html(s.consent_text)
+        let sverify = escape_html(verify_label(s.verify_method, s.verified_at))
+        let smeaning = if s.signature_meaning.is_empty() { "" } else { " &middot; Meaning: ${escape_html(s.signature_meaning)}" }
+
+        let sig_visual = if s.status == "signed" && s.signature_kind == "draw" && s.signature_data.starts_with("data:image/png;base64,") {
+            let safe_src = escape_html(s.signature_data)
+            "<img class=\"sig-img\" src=\"$safe_src\" alt=\"Drawn signature of $sname\" />"
+        } else if s.status == "signed" {
+            let safe_sig = escape_html(s.signature_data)
+            let ff = font_family_for(s.signature_font)
+            "<div class=\"sig-typed\" style=\"font-family: $ff\">$safe_sig</div>"
+        } else if s.status == "declined" {
+            let safe_reason = escape_html(s.declined_reason)
+            "<div class=\"sig-declined\">Declined: $safe_reason</div>"
+        } else {
+            "<div class=\"sig-pending\">Awaiting signature</div>"
+        }
+
+        signers_html.push_str("<div class=\"signer-card\">")
+        signers_html.push_str("<div class=\"signer-head\"><div><div class=\"signer-name\">$sname</div><div class=\"signer-meta\">$semail &middot; $srole &middot; Order #${s.sign_order}</div></div><span class=\"pill pill-$sstatus\">$sstatus</span></div>")
+        signers_html.push_str("<div class=\"sig-box\">$sig_visual</div>")
+        signers_html.push_str("<div class=\"signer-foot\"><span>Signed: $ssigned</span><span>IP: $sip</span></div>")
+        signers_html.push_str("<div class=\"verify-line\">Identity check: $sverify$smeaning</div>")
+        if !sconsent.is_empty() {
+            signers_html.push_str("<div class=\"consent-line\">Consent: &ldquo;$sconsent&rdquo;</div>")
+        }
+        signers_html.push_str("</div>")
+    }
+
+    let fields_html = std.bytes.Bytes.new()
+    let filled_fields: u64 = 0
+    for i in 0..detail.fields.len() {
+        let f = detail.fields[i]
+        if f.value.is_empty() { continue }
+        filled_fields += 1
+        let flabel = escape_html(f.label)
+        let ftype = escape_html(f.field_type)
+        let fval = if f.value.starts_with("data:image/png;base64,") {
+            "[Drawn image captured]"
+        } else {
+            escape_html(f.value)
+        }
+        let ftime = escape_html(f.filled_at)
+        fields_html.push_str("<tr><td>$flabel</td><td class=\"mono\">$ftype</td><td>$fval</td><td class=\"mono\">$ftime</td></tr>")
+    }
+
+    let audit_html = std.bytes.Bytes.new()
+    for i in 0..detail.audit.len() {
+        let ev = detail.audit[i]
+        let ev_type = escape_html(ev.event_type)
+        let ev_actor = escape_html(ev.actor)
+        let ev_detail = escape_html(ev.detail)
+        let ev_time = escape_html(ev.created_at)
+        let ev_hash_short = if ev.event_hash.len() >= 16 { escape_html(ev.event_hash[0..16]) } else { escape_html(ev.event_hash) }
+        audit_html.push_str("<tr><td class=\"mono\">#${ev.seq}</td><td class=\"mono\">$ev_time</td><td><strong>$ev_type</strong><div class=\"sub\">$ev_detail</div></td><td>$ev_actor</td><td class=\"mono\">$ev_hash_short&hellip;</td></tr>")
+    }
+
+    let signers_str = signers_html.to_str() ?? ""
+    let cc_str = cc_html.to_str() ?? ""
+    let fields_str = fields_html.to_str() ?? ""
+    let audit_str = audit_html.to_str() ?? ""
+
+    let doc_excerpt = if !doc.content_text.is_empty() {
+        let safe_body = escape_html(doc.content_text)
+        "<section class=\"block\"><h2>Executed Agreement Text</h2><pre class=\"doc-body\">$safe_body</pre></section>"
+    } else {
+        "<section class=\"block\"><h2>Attached Document</h2><p class=\"sub\">Binary file <strong>$filename</strong> (${escape_html(doc.mime_type)}) fingerprinted with SHA-256 above.</p></section>"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str(r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><title>Oath Certificate — "#)
+    out.push_str(title)
+    out.push_str(r#"</title><style>
+:root{--bg:#FAFAFA;--paper:#FFFFFF;--ink:#09090B;--muted:#71717A;--line:#E4E4E7;--accent:#DC2626;--ok:#15803D;--ok-bg:#F0FDF4;--bad:#B91C1C;--bad-bg:#FEF2F2}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,'Inter',sans-serif;padding:32px 20px;-webkit-font-smoothing:antialiased}
+.sheet{max-width:860px;margin:0 auto;background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:36px 40px}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;border-bottom:1px solid var(--line);padding-bottom:22px;margin-bottom:22px;flex-wrap:wrap}
+.top-left{display:flex;align-items:flex-start;gap:16px}
+.cert-mark{display:flex;flex-direction:column;align-items:center;gap:6px;flex-shrink:0}
+.cert-mark svg{display:block}
+.cert-mark-label{font:600 9px/1 'SF Mono',ui-monospace,monospace;letter-spacing:.1em;color:var(--muted)}
+.brand{font:600 11px/1 'SF Mono',ui-monospace,monospace;letter-spacing:.12em;text-transform:uppercase;color:var(--accent);margin-bottom:6px}
+h1{margin:0;font:600 24px/1.2 -apple-system,BlinkMacSystemFont,'Inter',sans-serif;letter-spacing:-.025em}
+.desc{margin:5px 0 0;color:var(--muted);font-size:13px}
+.actions{display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap}
+.btn{appearance:none;border:1px solid var(--ink);background:var(--ink);color:#fff;padding:8px 13px;border-radius:999px;font:500 12.5px/1 inherit;cursor:pointer;text-decoration:none}
+.btn-ghost{background:#fff;color:var(--ink);border-color:var(--line)}
+.badge-ok,.badge-bad{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;font:600 11px/1.2 'SF Mono',ui-monospace,monospace;letter-spacing:.04em;margin-bottom:20px}
+.badge-ok{background:var(--ok-bg);color:var(--ok);border:1px solid #BBF7D0}
+.badge-bad{background:var(--bad-bg);color:var(--bad);border:1px solid #FECACA}
+.meta-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;background:#FAFAFA;border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin-bottom:24px}
+.kv label{display:block;font:600 10px/1.2 'SF Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:4px}
+.kv div{word-break:break-all;font-size:13px}
+.mono{font-family:'SF Mono',ui-monospace,Menlo,monospace;font-size:12px}
+.block{margin-top:24px}
+h2{font:600 14px/1.3 -apple-system,BlinkMacSystemFont,'Inter',sans-serif;letter-spacing:-.01em;margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.signers{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.signer-card{border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:#fff}
+.signer-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.signer-name{font-weight:600;font-size:14px}
+.signer-meta{font-size:12px;color:var(--muted)}
+.pill{font:600 10px/1 'SF Mono',ui-monospace,monospace;text-transform:uppercase;padding:4px 8px;border-radius:6px;background:#F4F4F5;color:var(--muted)}
+.pill-signed{background:#F0FDF4;color:#15803D;border:1px solid #BBF7D0}
+.pill-declined{background:#FEF2F2;color:#B91C1C;border:1px solid #FECACA}
+.sig-box{margin:12px 0;min-height:70px;border:1px dashed #D4D4D8;border-radius:8px;display:flex;align-items:center;justify-content:center;padding:10px;background:#FAFAFA}
+.sig-img{max-height:62px;max-width:100%;object-fit:contain}
+.sig-typed{font-size:26px;color:var(--ink);font-style:italic}
+.sig-pending{color:var(--muted);font-style:italic;font-size:12px}
+.sig-declined{color:var(--bad);font-size:12px}
+.signer-foot{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);gap:8px;flex-wrap:wrap}
+.verify-line{margin-top:6px;font-size:11px;color:var(--ink);font-family:'SF Mono',ui-monospace,monospace}
+.consent-line{margin-top:6px;padding-top:6px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
+.cc-list{display:flex;gap:8px;flex-wrap:wrap}
+.cc-chip{padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px;background:#FAFAFA}
+.doc-body{white-space:pre-wrap;font:13px/1.65 -apple-system,BlinkMacSystemFont,'Inter',sans-serif;background:#FAFAFA;border:1px solid var(--line);border-radius:8px;padding:16px 18px;max-height:360px;overflow:auto;margin:0}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font:600 10px/1 'SF Mono',ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.sub{color:var(--muted);font-size:12px}
+.footer{margin-top:28px;padding-top:14px;border-top:1px solid var(--line);display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
+@media print{body{background:#fff;padding:0}.sheet{border:none;padding:12px}.actions{display:none}.doc-body{max-height:none}}
+</style></head><body><div class="sheet">"#)
+
+    let seal_svg = if !branding.logo_url.trim().is_empty() {
+        let safe_logo = escape_html(branding.logo_url.trim())
+        "<div class=\"cert-mark\"><img src=\"$safe_logo\" alt=\"$org_name\" style=\"max-height:48px;max-width:110px;object-fit:contain;border-radius:8px\"><div class=\"cert-mark-label\">$org_name</div></div>"
+    } else {
+        oath.logo.certificate_seal_svg(detail.integrity_ok && doc.status == "completed")
+    }
+    out.push_str("<div class=\"top\"><div class=\"top-left\">$seal_svg<div><div class=\"brand\" style=\"color:$brand_color\">$org_name &middot; CERTIFICATE OF COMPLETION</div><h1>$title</h1>")
+    if !desc.is_empty() {
+        out.push_str("<p class=\"desc\">$desc</p>")
+    }
+    out.push_str("</div></div><div class=\"actions\"><a class=\"btn btn-ghost\" href=\"/doc/$doc_id\">&larr; Back</a><a class=\"btn btn-ghost\" href=\"/api/documents/$doc_id/audit.csv\">Audit CSV</a><button class=\"btn\" onclick=\"window.print()\">Print / PDF</button></div></div>")
+    out.push_str("<div class=\"$badge_cls\">&#10003; $badge_label &mdash; $note</div>")
+
+    out.push_str("<div class=\"meta-grid\">")
+    out.push_str("<div class=\"kv\"><label>Envelope ID</label><div class=\"mono\">$doc_id</div></div>")
+    out.push_str("<div class=\"kv\"><label>Status</label><div class=\"mono\">$status_upper</div></div>")
+    out.push_str("<div class=\"kv\"><label>Initiated By</label><div>$owner</div></div>")
+    out.push_str("<div class=\"kv\"><label>File / Source</label><div>$filename</div></div>")
+    out.push_str("<div class=\"kv\"><label>Created (UTC)</label><div class=\"mono\">$created_at</div></div>")
+    out.push_str("<div class=\"kv\"><label>Completed (UTC)</label><div class=\"mono\">$completed_at</div></div>")
+    out.push_str("<div class=\"kv\" style=\"grid-column:1/-1\"><label>Document SHA-256 Fingerprint</label><div class=\"mono\">$sha</div></div>")
+    out.push_str("<div class=\"kv\" style=\"grid-column:1/-1\"><label>Tamper-Evident Completion Seal</label><div class=\"mono\">$seal</div></div>")
+    out.push_str("</div>")
+
+    out.push_str("<section class=\"block\"><h2>Signatures &amp; Identity Checks</h2><div class=\"signers\">$signers_str</div></section>")
+    if cc_count > 0 {
+        out.push_str("<section class=\"block\"><h2>CC Recipients (Completed Copy)</h2><div class=\"cc-list\">$cc_str</div></section>")
+    }
+    if filled_fields > 0 {
+        out.push_str("<section class=\"block\"><h2>Completed Document Fields</h2><table><thead><tr><th>Field</th><th>Type</th><th>Value</th><th>Recorded (UTC)</th></tr></thead><tbody>$fields_str</tbody></table></section>")
+    }
+    out.push_str(doc_excerpt)
+    out.push_str("<section class=\"block\"><h2>Hash-Chained Audit Trail</h2><table><thead><tr><th>Seq</th><th>Timestamp (UTC)</th><th>Event</th><th>Actor</th><th>Chain Hash</th></tr></thead><tbody>$audit_str</tbody></table></section>")
+    let support_bit = if support_email.is_empty() { "Verify anytime at /verify" } else { "Support: $support_email &middot; Verify at /verify" }
+    out.push_str("<div class=\"footer\"><span>Issued by $org_name (Oath Blood native server)</span><span>$support_bit</span></div>")
+    out.push_str("</div></body></html>")
+    out.to_str() ?? ""
+}

@@ -1,0 +1,214 @@
+namespace oath.crypto
+
+const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+/// Encodes a byte slice as lowercase hexadecimal text.
+pub fn to_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi: u64 = (b >> 4).to_u64()
+        let lo: u64 = (b & 0x0f).to_u64()
+        out.push_byte(HEX_DIGITS[hi])
+        out.push_byte(HEX_DIGITS[lo])
+    }
+    out.to_str() ?? ""
+}
+
+/// Computes the lowercase hex SHA-256 digest of raw bytes.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    to_hex(digest)
+}
+
+/// Computes the lowercase hex SHA-256 digest of a UTF-8 string.
+pub fn sha256_str(text: str) -> str {
+    let digest = std.crypto.sha256(text)
+    to_hex(digest)
+}
+
+/// Generates a random lowercase hex token of `byte_len` bytes (2 * byte_len hex chars).
+pub fn random_token(byte_len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(byte_len)?
+    to_hex(raw)
+}
+
+/// Generates a 6-digit numeric one-time verification code using CSPRNG bytes.
+pub fn random_otp_6() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(4)?
+    let n: u64 = (raw[0].to_u64() << 24)
+        | (raw[1].to_u64() << 16)
+        | (raw[2].to_u64() << 8)
+        | raw[3].to_u64()
+    let code = n % 1_000_000
+    let out = std.bytes.Bytes.with_capacity(6)
+    let div: u64 = 100_000
+    loop (d: u64 = div, rem: u64 = code) {
+        let digit: u8 = ((rem / d) + 48).to_u8()
+        out.push_byte(digit)
+        if d == 1 { break }
+        continue(d / 10, rem % d)
+    }
+    out.to_str() ?? "000000"
+}
+
+/// Hashes a signing token with domain separation for at-rest storage.
+pub fn hash_token(token: str) -> str {
+    sha256_str("oath:token:v1|$token")
+}
+
+/// Hashes an access code or OTP for at-rest storage (case/whitespace normalized).
+pub fn hash_secret_code(code: str) -> str {
+    let clean = code.trim()
+    sha256_str("oath:code:v1|$clean")
+}
+
+/// Computes the raw SHA-256 digest of a document's canonical bytes.
+/// Decodes base64 data URLs so the digest matches standard `sha256sum` / Web Crypto `crypto.subtle.digest`.
+pub fn document_digest(content_text: str, content_data_url: str) -> str {
+    if !content_data_url.is_empty() {
+        let marker = "base64,"
+        let idx_opt = (try content_data_url.find(marker)).ok()
+        if idx_opt is .Some(pos) {
+            let start = pos + marker.len()
+            let b64 = content_data_url[start..]
+            let decoded_opt = (try std.enc.base64_decode_vec_with(b64, .Standard, .Lenient)).ok()
+            if decoded_opt is .Some(raw_bytes) {
+                return sha256_hex(raw_bytes)
+            }
+        }
+        return sha256_str(content_data_url)
+    }
+    sha256_str(content_text)
+}
+
+pub struct AuditHashInput {
+    pub prev_hash: str
+    pub doc_id: str
+    pub seq: i64
+    pub event_type: str
+    pub actor: str
+    pub detail: str
+    pub created_at: str
+}
+
+/// Computes a SHA-256 hash-chain link for an audit event.
+pub fn audit_event_hash(input: AuditHashInput) -> str {
+    let payload = "oath:audit:v1|${input.prev_hash}|${input.doc_id}|${input.seq}|${input.event_type}|${input.actor}|${input.detail}|${input.created_at}"
+    sha256_str(payload)
+}
+
+/// Computes the final tamper-evident seal hash over the document digest and all signer proofs.
+pub fn seal_digest(doc_id: str, content_sha256: str, signer_summary: str) -> str {
+    let payload = "oath:seal:v1|$doc_id|$content_sha256|$signer_summary"
+    sha256_str(payload)
+}
+
+/// Computes lowercase hex HMAC-SHA256 over `payload` using `secret` (used for webhook signing).
+pub fn hmac_sha256_hex(secret: str, payload: str) -> str {
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), std.bytes.of_str(payload).view_of())
+    to_hex(mac)
+}
+
+/// Constant-time equality check on two UTF-8 strings.
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+/// Hashes a password with Argon2id (16 MiB, t=2, p=1, 32-byte key) and a 16-byte CSPRNG salt.
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    let salt = std.sys.Random.bytes(16)?
+    let hash = std.crypto.argon2id(std.bytes.of_str(password).view_of(), salt.view_of(), 16384, 2, 1, 32)?
+    let salt_hex = to_hex(salt)
+    let hash_hex = to_hex(hash)
+    "argon2id$$m=16384,t=2,p=1$$$salt_hex$$$hash_hex"
+}
+
+/// Verifies a plaintext password against a stored Argon2id hash string in constant time.
+pub fn verify_password(password: str, stored_hash: str) -> bool {
+    let parts = stored_hash.split("$")
+    if parts.len() != 4 || parts[0] != "argon2id" {
+        return false
+    }
+    let salt_opt = (try std.enc.hex_decode_vec(parts[2])).ok()
+    let expected_opt = (try std.enc.hex_decode_vec(parts[3])).ok()
+    let .Some(salt) = salt_opt else { return false }
+    let .Some(expected) = expected_opt else { return false }
+    let actual_opt = (try std.crypto.argon2id(
+        std.bytes.of_str(password).view_of(),
+        salt.view_of(),
+        16384,
+        2,
+        1,
+        expected.len(),
+    )).ok()
+    let .Some(actual) = actual_opt else { return false }
+    std.crypto.ct_eq(actual.view_of(), expected.view_of())
+}
+
+/// Generates a 160-bit Base32 (RFC 4648, unpadded) secret for RFC 6238 TOTP authenticator apps.
+pub fn totp_generate_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(20)?
+    std.enc.base32_str(raw.view_of(), .StandardNoPad)
+}
+
+/// Computes the 6-digit RFC 6238 TOTP code (HMAC-SHA1, 30s period) for a given Unix timestamp in seconds.
+pub fn totp_code_at(secret_b32: str, unix_secs: u64) -> str {
+    let clean = secret_b32.trim().replace(" ", "").replace("-", "")
+    let key_opt = (try std.enc.base32_decode_vec(std.bytes.of_str(clean).view_of(), .StandardNoPad)).ok()
+    let .Some(key) = key_opt else { return "" }
+    let counter: u64 = unix_secs / 30
+    let msg = std.bytes.Bytes.with_capacity(8)
+    msg.push_u64_be(counter)
+    let mac = std.crypto.hmac_sha1(key.view_of(), msg.view_of())
+    let off: u64 = (mac[19] & 0x0f).to_u64()
+    let bin: u64 = ((mac[off] & 0x7f).to_u64() << 24)
+        | (mac[off + 1].to_u64() << 16)
+        | (mac[off + 2].to_u64() << 8)
+        | mac[off + 3].to_u64()
+    let code = bin % 1_000_000
+    let out = std.bytes.Bytes.with_capacity(6)
+    loop (d: u64 = 100_000, rem: u64 = code) {
+        let digit: u8 = ((rem / d) + 48).to_u8()
+        out.push_byte(digit)
+        if d == 1 { break }
+        continue(d / 10, rem % d)
+    }
+    out.to_str() ?? "000000"
+}
+
+/// Verifies a 6-digit TOTP code allowing +-1 time step (30s) clock drift.
+pub fn totp_verify(secret_b32: str, code: str, unix_secs: u64) -> bool {
+    let clean = code.trim().replace(" ", "")
+    if clean.len() != 6 {
+        return false
+    }
+    let cur = totp_code_at(secret_b32, unix_secs)
+    if !cur.is_empty() && ct_eq_str(cur, clean) {
+        return true
+    }
+    if unix_secs >= 30 {
+        let prev = totp_code_at(secret_b32, unix_secs - 30)
+        if !prev.is_empty() && ct_eq_str(prev, clean) {
+            return true
+        }
+    }
+    let next = totp_code_at(secret_b32, unix_secs + 30)
+    !next.is_empty() && ct_eq_str(next, clean)
+}
+
+/// Computes an OIDC PKCE S256 code challenge (`BASE64URL-NOPAD(SHA256(verifier))`).
+pub fn pkce_challenge_s256(verifier: str) -> str {
+    let digest = std.crypto.sha256(verifier)
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// Hashes an API key (`oath_sk_...`) or session token with domain separation.
+pub fn hash_api_key(raw_key: str) -> str {
+    sha256_str("oath:apikey:v1|$raw_key")
+}
+
+/// Hashes an HTTP session token with domain separation.
+pub fn hash_session_token(raw_token: str) -> str {
+    sha256_str("oath:session:v1|$raw_token")
+}

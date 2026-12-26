@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/oath
+
+*.db
+*.db-wal
+*.db-shm
+.env

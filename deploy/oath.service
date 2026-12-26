@@ -1,0 +1,19 @@
+[Unit]
+Description=Oath Self-Hosted e-Signature Server (Blood)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/oath
+EnvironmentFile=-/etc/oath.env
+ExecStart=/opt/oath/oath --host 127.0.0.1 --port 8080 --db /var/lib/oath/oath.db --trust-proxy
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/oath
+
+[Install]
+WantedBy=multi-user.target

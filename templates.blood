@@ -1,0 +1,575 @@
+namespace oath.templates
+
+priv const MAX_BULK_ROWS: u64 = 200
+
+priv fn map_sql_err(err: sql.Error) -> oath.model.OathError {
+    match err {
+        .NotFound => .NotFound { message: "Template or record not found" }
+        .UniqueViolation => .Conflict { message: "Duplicate record conflict" }
+        _ => .Internal { message: "Database operation failed" }
+    }
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Initializes Milestone 2 tables: organization branding, templates, template roles/fields, and email outbox.
+pub fn init_schema() needs { sql.Db } fails { oath.model.OathError } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS org_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            org_name TEXT NOT NULL DEFAULT 'Oath',
+            logo_url TEXT NOT NULL DEFAULT '',
+            brand_color TEXT NOT NULL DEFAULT '#111111',
+            support_email TEXT NOT NULL DEFAULT '',
+            terms_url TEXT NOT NULL DEFAULT '',
+            privacy_url TEXT NOT NULL DEFAULT '',
+            email_from TEXT NOT NULL DEFAULT 'Oath <onboarding@resend.dev>',
+            disclosure_text TEXT NOT NULL DEFAULT ''
+        );
+
+        INSERT OR IGNORE INTO org_settings(id, org_name, brand_color) VALUES(1, 'Oath', '#111111');
+
+        CREATE TABLE IF NOT EXISTS templates (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            filename TEXT NOT NULL DEFAULT 'template.txt',
+            mime_type TEXT NOT NULL DEFAULT 'text/plain',
+            content_text TEXT NOT NULL DEFAULT '',
+            content_data_url TEXT NOT NULL DEFAULT '',
+            content_sha256 TEXT NOT NULL,
+            visibility TEXT NOT NULL DEFAULT 'team',
+            created_by TEXT NOT NULL DEFAULT 'Document Owner',
+            created_at TEXT NOT NULL,
+            deadline_days INTEGER NOT NULL DEFAULT 30,
+            reminder_days INTEGER NOT NULL DEFAULT 3
+        );
+
+        CREATE TABLE IF NOT EXISTS template_roles (
+            id TEXT PRIMARY KEY,
+            template_id TEXT NOT NULL,
+            role_name TEXT NOT NULL,
+            recipient_kind TEXT NOT NULL DEFAULT 'signer',
+            sign_order INTEGER NOT NULL DEFAULT 1,
+            verify_method TEXT NOT NULL DEFAULT 'none',
+            FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS template_fields (
+            id TEXT PRIMARY KEY,
+            template_id TEXT NOT NULL,
+            role_id TEXT NOT NULL,
+            field_type TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            page INTEGER NOT NULL DEFAULT 1,
+            x REAL NOT NULL DEFAULT 10.0,
+            y REAL NOT NULL DEFAULT 72.0,
+            width REAL NOT NULL DEFAULT 28.0,
+            height REAL NOT NULL DEFAULT 8.0,
+            required INTEGER NOT NULL DEFAULT 1,
+            options_csv TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE CASCADE,
+            FOREIGN KEY (role_id) REFERENCES template_roles(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS outbox_emails (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id TEXT NOT NULL DEFAULT '',
+            to_email TEXT NOT NULL,
+            to_name TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL,
+            body_text TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'outbox',
+            status TEXT NOT NULL DEFAULT 'stored',
+            error_msg TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_outbox_created ON outbox_emails(id DESC);
+        """
+    try { sql.exec_script(ddl)? } catch { e => fail map_sql_err(e) }
+}
+
+/// Returns the organization branding & disclosure settings.
+pub fn get_branding() -> oath.model.BrandingConfig needs { sql.Db } fails { oath.model.OathError } {
+    let opt = try {
+        sql.query_opt<oath.model.BrandingConfig>(
+            "SELECT org_name, logo_url, brand_color, support_email, terms_url, privacy_url, email_from, disclosure_text FROM org_settings WHERE id = 1",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let def = oath.model.BrandingConfig {}
+    let .Some(row) = opt else { return def }
+    let disc = if row.disclosure_text.trim().is_empty() { def.disclosure_text } else { row.disclosure_text }
+    oath.model.BrandingConfig { disclosure_text: disc, ..row }
+}
+
+/// Updates organization branding (name, logo URL, brand color, support email, legal links, sender address).
+pub fn update_branding(req: oath.model.BrandingConfig) -> oath.model.BrandingConfig needs { sql.Db } fails { oath.model.OathError } {
+    let org_name = if req.org_name.trim().is_empty() { "Oath" } else { req.org_name.trim() }
+    let color = if req.brand_color.trim().is_empty() { "#111111" } else { req.brand_color.trim() }
+    let email_from = if req.email_from.trim().is_empty() { "Oath <onboarding@resend.dev>" } else { req.email_from.trim() }
+
+    let _ = try {
+        sql.exec(
+            "UPDATE org_settings SET org_name = ?, logo_url = ?, brand_color = ?, support_email = ?, terms_url = ?, privacy_url = ?, email_from = ?, disclosure_text = ? WHERE id = 1",
+            [
+                sql.text(org_name),
+                sql.text(req.logo_url.trim()),
+                sql.text(color),
+                sql.text(req.support_email.trim()),
+                sql.text(req.terms_url.trim()),
+                sql.text(req.privacy_url.trim()),
+                sql.text(email_from),
+                sql.text(req.disclosure_text.trim()),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    get_branding()?
+}
+
+priv fn fetch_template_row(id: str) -> oath.model.TemplateRow needs { sql.Db } fails { oath.model.OathError } {
+    let opt = try {
+        sql.query_opt<oath.model.TemplateRow>(
+            "SELECT id, name, description, filename, mime_type, content_text, content_data_url, content_sha256, visibility, created_by, created_at, deadline_days, reminder_days FROM templates WHERE id = ?",
+            [sql.text(id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+    let .Some(t) = opt else { fail .NotFound { message: "Template not found" } }
+    t
+}
+
+priv fn fetch_template_roles(template_id: str) -> Vec<oath.model.TemplateRoleRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_as<oath.model.TemplateRoleRow>(
+            "SELECT id, template_id, role_name, recipient_kind, sign_order, verify_method FROM template_roles WHERE template_id = ? ORDER BY recipient_kind DESC, sign_order ASC, rowid ASC",
+            [sql.text(template_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+priv fn fetch_template_fields(template_id: str) -> Vec<oath.model.TemplateFieldRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_as<oath.model.TemplateFieldRow>(
+            "SELECT id, template_id, role_id, field_type, label, page, x, y, width, height, required, options_csv FROM template_fields WHERE template_id = ? ORDER BY page ASC, y ASC, x ASC",
+            [sql.text(template_id)],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
+
+/// Lists all reusable templates with role and field counts.
+pub fn list_templates() -> Vec<oath.model.TemplateSummary> needs { sql.Db } fails { oath.model.OathError } {
+    let rows = try {
+        sql.query_as<oath.model.TemplateRow>(
+            "SELECT id, name, description, filename, mime_type, content_text, content_data_url, content_sha256, visibility, created_by, created_at, deadline_days, reminder_days FROM templates ORDER BY created_at DESC",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let out: Vec<oath.model.TemplateSummary> = []
+    for i in 0..rows.len() {
+        let t = rows[i]
+        let roles = fetch_template_roles(t.id)?
+        let fields = fetch_template_fields(t.id)?
+        out.push(oath.model.TemplateSummary {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            description: t.description.clone(),
+            filename: t.filename.clone(),
+            visibility: t.visibility.clone(),
+            created_by: t.created_by.clone(),
+            created_at: t.created_at.clone(),
+            role_count: roles.len().to_i64(),
+            field_count: fields.len().to_i64(),
+        })
+    }
+    out
+}
+
+/// Fetches full template details including roles and placed fields.
+pub fn get_template(id: str) -> oath.model.TemplateDetail needs { sql.Db } fails { oath.model.OathError } {
+    let t = fetch_template_row(id)?
+    let roles = fetch_template_roles(id)?
+    let fields = fetch_template_fields(id)?
+    oath.model.TemplateDetail { template: t, roles, fields }
+}
+
+/// Creates a reusable template with role placeholders and pre-placed fields.
+pub fn create_template(
+    req: oath.model.CreateTemplateReq,
+) -> oath.model.TemplateDetail needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let name = req.name.trim()
+    if name.is_empty() {
+        fail .BadRequest { message: "Template name is required" }
+    }
+    if req.content_text.trim().is_empty() && req.content_data_url.trim().is_empty() {
+        fail .BadRequest { message: "Template requires agreement text or an uploaded file" }
+    }
+    if req.roles.len() == 0 {
+        fail .BadRequest { message: "Template requires at least one signer role" }
+    }
+
+    let tid_rand = try { oath.crypto.random_token(8)? } catch { _ => fail .Internal { message: "Failed to generate template ID" } }
+    let tid = "tpl_$tid_rand"
+    let created_at = now_rfc3339()
+    let sha = oath.crypto.document_digest(req.content_text, req.content_data_url)
+    let vis = if req.visibility.trim() == "private" { "private" } else { "team" }
+    let created_by = if req.created_by.trim().is_empty() { "Document Owner" } else { req.created_by.trim() }
+    let filename = if req.filename.trim().is_empty() { "template.txt" } else { req.filename.trim() }
+    let mime = if req.mime_type.trim().is_empty() { "text/plain" } else { req.mime_type.trim() }
+
+    let _ = try {
+        sql.exec(
+            "INSERT INTO templates(id, name, description, filename, mime_type, content_text, content_data_url, content_sha256, visibility, created_by, created_at, deadline_days, reminder_days) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(tid),
+                sql.text(name),
+                sql.text(req.description.trim()),
+                sql.text(filename),
+                sql.text(mime),
+                sql.text(req.content_text),
+                sql.text(req.content_data_url),
+                sql.text(sha),
+                sql.text(vis),
+                sql.text(created_by),
+                sql.text(created_at),
+                sql.int(req.deadline_days),
+                sql.int(req.reminder_days),
+            ],
+        )?
+    } catch { e => fail map_sql_err(e) }
+
+    let role_ids: Vec<str> = []
+    for i in 0..req.roles.len() {
+        let r = req.roles[i]
+        let rid_rand = try { oath.crypto.random_token(6)? } catch { _ => fail .Internal { message: "Failed to generate role ID" } }
+        let rid = "role_$rid_rand"
+        let rname = if r.role_name.trim().is_empty() { "Signer ${i + 1}" } else { r.role_name.trim() }
+        let kind = if r.recipient_kind.trim() == "cc" { "cc" } else { "signer" }
+        let order_num: i64 = if kind == "cc" { 0 } else if r.sign_order > 0 { r.sign_order } else { (i + 1).to_i64() }
+        let vm = if kind == "cc" || r.verify_method.trim().is_empty() { "none" } else { r.verify_method.trim() }
+        let _ = try {
+            sql.exec(
+                "INSERT INTO template_roles(id, template_id, role_name, recipient_kind, sign_order, verify_method) VALUES(?, ?, ?, ?, ?, ?)",
+                [sql.text(rid), sql.text(tid), sql.text(rname), sql.text(kind), sql.int(order_num), sql.text(vm)],
+            )?
+        } catch { e => fail map_sql_err(e) }
+        role_ids.push(rid)
+    }
+
+    for i in 0..req.fields.len() {
+        let f = req.fields[i]
+        let ridx = if f.role_index >= 0 && f.role_index.to_u64() < role_ids.len() { f.role_index.to_u64() } else { 0 }
+        let role_id = role_ids[ridx].clone()
+        let fid_rand = try { oath.crypto.random_token(6)? } catch { _ => fail .Internal { message: "Failed to generate field ID" } }
+        let fid = "tfld_$fid_rand"
+        let req_flag: i64 = if f.required { 1 } else { 0 }
+        let label = if f.label.trim().is_empty() { f.field_type.trim() } else { f.label.trim() }
+        let _ = try {
+            sql.exec(
+                "INSERT INTO template_fields(id, template_id, role_id, field_type, label, page, x, y, width, height, required, options_csv) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(fid),
+                    sql.text(tid),
+                    sql.text(role_id),
+                    sql.text(f.field_type.trim()),
+                    sql.text(label),
+                    sql.int(if f.page < 1 { 1 } else { f.page }),
+                    sql.real(f.x),
+                    sql.real(f.y),
+                    sql.real(f.width),
+                    sql.real(f.height),
+                    sql.int(req_flag),
+                    sql.text(f.options_csv.trim()),
+                ],
+            )?
+        } catch { e => fail map_sql_err(e) }
+    }
+
+    get_template(tid)?
+}
+
+/// Converts any existing envelope into a reusable template (preserving document, fields, and role order).
+pub fn save_envelope_as_template(
+    doc_id: str,
+    req: oath.model.SaveAsTemplateReq,
+) -> oath.model.TemplateDetail needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let detail = oath.store.get_document(doc_id)?
+    let d = detail.document
+
+    let roles: Vec<oath.model.CreateTemplateRoleInput> = []
+    let signer_to_idx: Map<str, i64> = Map.new()
+    for i in 0..detail.signers.len() {
+        let s = detail.signers[i]
+        signer_to_idx.insert(s.id.clone(), i.to_i64())
+        roles.push(oath.model.CreateTemplateRoleInput {
+            role_name: if s.role.trim().is_empty() { "Role ${i + 1}" } else { s.role.clone() },
+            recipient_kind: s.recipient_kind.clone(),
+            sign_order: s.sign_order,
+            verify_method: s.verify_method.clone(),
+        })
+    }
+
+    let fields: Vec<oath.model.CreateTemplateFieldInput> = []
+    for i in 0..detail.fields.len() {
+        let f = detail.fields[i]
+        let ridx = signer_to_idx.lookup(f.signer_id) ?? 0
+        fields.push(oath.model.CreateTemplateFieldInput {
+            role_index: ridx,
+            field_type: f.field_type.clone(),
+            label: f.label.clone(),
+            page: f.page,
+            x: f.x,
+            y: f.y,
+            width: f.width,
+            height: f.height,
+            required: f.required != 0,
+            options_csv: f.options_csv.clone(),
+        })
+    }
+
+    let tpl_name = if req.name.trim().is_empty() { "${d.title} Template" } else { req.name.trim() }
+    create_template(oath.model.CreateTemplateReq {
+        name: tpl_name,
+        description: d.description.clone(),
+        filename: d.filename.clone(),
+        mime_type: d.mime_type.clone(),
+        content_text: d.content_text.clone(),
+        content_data_url: d.content_data_url.clone(),
+        visibility: req.visibility.clone(),
+        created_by: d.created_by.clone(),
+        deadline_days: 30,
+        reminder_days: d.reminder_days,
+        roles,
+        fields,
+    })?
+}
+
+/// Deletes a template by ID.
+pub fn delete_template(id: str) needs { sql.Db } fails { oath.model.OathError } {
+    let _ = fetch_template_row(id)?
+    let _ = try {
+        sql.exec("DELETE FROM templates WHERE id = ?", [sql.text(id)])?
+    } catch { e => fail map_sql_err(e) }
+}
+
+/// Instantiates a template into a new draft (or sent envelope) with concrete signers assigned to each role.
+pub fn use_template(
+    template_id: str,
+    req: oath.model.UseTemplateReq,
+) -> oath.model.DocumentDetail needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let detail = get_template(template_id)?
+    let tpl = detail.template
+
+    if req.signers.len() == 0 {
+        fail .BadRequest { message: "Provide recipient names and emails for this template" }
+    }
+
+    let signers: Vec<oath.model.CreateSignerInput> = []
+    let role_to_signer_idx: Map<str, i64> = Map.new()
+    let active_idx: i64 = 0
+
+    for i in 0..detail.roles.len() {
+        let role = detail.roles[i]
+        let matched: Option<oath.model.UseTemplateSignerInput> = .None
+        for j in 0..req.signers.len() {
+            if !req.signers[j].role_id.is_empty() && req.signers[j].role_id == role.id {
+                matched = .Some(req.signers[j].clone())
+            }
+        }
+        if matched is .None && i < req.signers.len() {
+            matched = .Some(req.signers[i].clone())
+        }
+        if matched is .Some(inp) {
+            if role.recipient_kind == "signer" {
+                role_to_signer_idx.insert(role.id.clone(), active_idx)
+                active_idx += 1
+            }
+            let vm = if role.verify_method == "access_code" && inp.access_code.trim().is_empty() {
+                "none"
+            } else {
+                role.verify_method.clone()
+            }
+            signers.push(oath.model.CreateSignerInput {
+                name: inp.name.clone(),
+                email: inp.email.clone(),
+                role: role.role_name.clone(),
+                recipient_kind: role.recipient_kind.clone(),
+                sign_order: role.sign_order,
+                verify_method: vm,
+                access_code: inp.access_code.clone(),
+            })
+        }
+    }
+
+    let fields: Vec<oath.model.FieldInput> = []
+    for i in 0..detail.fields.len() {
+        let f = detail.fields[i]
+        let sidx = role_to_signer_idx.lookup(f.role_id) ?? 0
+        fields.push(oath.model.FieldInput {
+            signer_index: sidx,
+            field_type: f.field_type.clone(),
+            label: f.label.clone(),
+            page: f.page,
+            x: f.x,
+            y: f.y,
+            width: f.width,
+            height: f.height,
+            required: f.required != 0,
+            options_csv: f.options_csv.clone(),
+        })
+    }
+
+    let title = if req.title.trim().is_empty() { tpl.name.clone() } else { req.title.trim() }
+    let created_by = if req.created_by.trim().is_empty() { tpl.created_by.clone() } else { req.created_by.trim() }
+
+    oath.store.create_document(oath.model.CreateDocumentReq {
+        title,
+        description: tpl.description.clone(),
+        filename: tpl.filename.clone(),
+        mime_type: tpl.mime_type.clone(),
+        content_text: tpl.content_text.clone(),
+        content_data_url: tpl.content_data_url.clone(),
+        created_by,
+        sequential: true,
+        send_now: req.send_now,
+        deadline_days: tpl.deadline_days,
+        reminder_days: tpl.reminder_days,
+        signers,
+        fields,
+    })?
+}
+
+/// Parses one RFC 4180 CSV line into trimmed fields.
+pub fn parse_csv_line(line: str) -> Vec<str> {
+    let cols: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_quotes {
+            if b == '"' {
+                if i + 1 < line.len() && line.byte(i + 1) == '"' {
+                    cur.push_byte('"')
+                    i += 2
+                    continue
+                }
+                in_quotes = false
+            } else {
+                cur.push_byte(b)
+            }
+        } else {
+            if b == '"' && cur.len() == 0 {
+                in_quotes = true
+            } else if b == ',' {
+                cols.push((cur.to_str() ?? "").trim())
+                cur.clear()
+            } else if b != '\r' {
+                cur.push_byte(b)
+            }
+        }
+        i += 1
+    }
+    cols.push((cur.to_str() ?? "").trim())
+    cols
+}
+
+/// Bulk-creates and optionally sends one envelope per CSV row (up to 200 rows per batch).
+/// Expected columns: `name,email` (plus optional `title` or additional `name2,email2` pairs for multi-role templates).
+pub fn bulk_send_csv(
+    template_id: str,
+    req: oath.model.BulkSendReq,
+) -> oath.model.BulkSendResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.model.OathError } {
+    let tpl_detail = get_template(template_id)?
+    let lines = req.csv_text.lines()
+    let data_rows: Vec<Vec<str>> = []
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let cols = parse_csv_line(ln)
+        if data_rows.len() == 0 && cols.len() >= 2 {
+            let h0 = cols[0]
+            let h1 = cols[1]
+            if h0 == "name" || h0 == "Name" || h1 == "email" || h1 == "Email" {
+                continue
+            }
+        }
+        data_rows.push(cols)
+    }
+
+    if data_rows.len() == 0 {
+        fail .BadRequest { message: "CSV contains no recipient rows (expected: name,email)" }
+    }
+    if data_rows.len() > MAX_BULK_ROWS {
+        fail .BadRequest { message: "Bulk send is limited to 200 rows per batch (got ${data_rows.len()})" }
+    }
+
+    let doc_ids: Vec<str> = []
+    let errors: Vec<str> = []
+    let created_count: i64 = 0
+    let failed_count: i64 = 0
+
+    for i in 0..data_rows.len() {
+        let cols = data_rows[i]
+        let row_num = i + 1
+        if cols.len() < 2 || cols[0].is_empty() || cols[1].is_empty() {
+            failed_count += 1
+            errors.push("Row $row_num: requires at least name and email")
+            continue
+        }
+        let signers: Vec<oath.model.UseTemplateSignerInput> = []
+        let cidx: u64 = 0
+        for r in 0..tpl_detail.roles.len() {
+            if cidx + 1 < cols.len() && !cols[cidx].is_empty() && !cols[cidx + 1].is_empty() {
+                signers.push(oath.model.UseTemplateSignerInput {
+                    role_id: tpl_detail.roles[r].id.clone(),
+                    name: cols[cidx].clone(),
+                    email: cols[cidx + 1].clone(),
+                })
+                cidx += 2
+            }
+        }
+        let custom_title = "${tpl_detail.template.name} — ${cols[0]}"
+        try {
+            let doc = use_template(template_id, oath.model.UseTemplateReq {
+                title: custom_title,
+                created_by: req.created_by.clone(),
+                send_now: req.send_now,
+                signers,
+            })?
+            doc_ids.push(doc.document.id)
+            created_count += 1
+        } catch {
+            oath.model.OathError.BadRequest { message }
+            | oath.model.OathError.Conflict { message }
+            | oath.model.OathError.NotFound { message }
+            | oath.model.OathError.Unauthorized { message }
+            | oath.model.OathError.Internal { message } => {
+                failed_count += 1
+                errors.push("Row $row_num: $message")
+            }
+        }
+    }
+
+    oath.model.BulkSendResult {
+        created_count,
+        failed_count,
+        doc_ids,
+        errors,
+    }
+}
+
+/// Lists recent emails recorded in the self-hosted outbox (newest first).
+pub fn list_outbox() -> Vec<oath.model.OutboxEmailRow> needs { sql.Db } fails { oath.model.OathError } {
+    try {
+        sql.query_as<oath.model.OutboxEmailRow>(
+            "SELECT id, doc_id, to_email, to_name, subject, body_text, provider, status, error_msg, created_at FROM outbox_emails ORDER BY id DESC LIMIT 100",
+            [],
+        )?
+    } catch { e => fail map_sql_err(e) }
+}
